@@ -2,7 +2,7 @@
 
 static pthread_once_t g_cfg_once = PTHREAD_ONCE_INIT;
 SHIM_INTERNAL pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
-SHIM_INTERNAL pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+SHIM_INTERNAL pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
 SHIM_INTERNAL bool g_debug = false;
 SHIM_INTERNAL bool g_disable = false;
@@ -17,10 +17,11 @@ SHIM_INTERNAL int g_pending_swap_interval = 1;
 SHIM_INTERNAL FaultPoint g_fault_point = FP_NONE;
 SHIM_INTERNAL int g_fault_at = 1;
 SHIM_INTERNAL int g_fault_count = 1;
+static pthread_mutex_t g_fault_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_fault_hits = 0;
-SHIM_INTERNAL bool g_recreate_fault_armed = false;
+static bool g_recreate_fault_armed = false;
 
-SHIM_INTERNAL bool fault_hit_locked(FaultPoint fp) {
+static bool fault_hit_impl(FaultPoint fp) {
     if (g_fault_point != fp) return false;
     g_fault_hits++;
     if (g_fault_hits < g_fault_at) return false;
@@ -28,13 +29,32 @@ SHIM_INTERNAL bool fault_hit_locked(FaultPoint fp) {
     return true;
 }
 
+SHIM_INTERNAL bool fault_hit_locked(FaultPoint fp) {
+    pthread_mutex_lock(&g_fault_lock);
+    bool hit = fault_hit_impl(fp);
+    pthread_mutex_unlock(&g_fault_lock);
+    return hit;
+}
+
 SHIM_INTERNAL bool fault_recreate_hit_locked(FaultPoint fp) {
-    if (g_fault_point != fp) return false;
-    if (g_recreate_fault_armed) {
-        g_recreate_fault_armed = false;
-        return true;
+    pthread_mutex_lock(&g_fault_lock);
+    bool hit = false;
+    if (g_fault_point == fp) {
+        if (g_recreate_fault_armed) {
+            g_recreate_fault_armed = false;
+            hit = true;
+        } else {
+            hit = fault_hit_impl(fp);
+        }
     }
-    return fault_hit_locked(fp);
+    pthread_mutex_unlock(&g_fault_lock);
+    return hit;
+}
+
+SHIM_INTERNAL void fault_arm_recreate(void) {
+    pthread_mutex_lock(&g_fault_lock);
+    g_recreate_fault_armed = true;
+    pthread_mutex_unlock(&g_fault_lock);
 }
 #endif
 

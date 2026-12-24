@@ -104,6 +104,7 @@ typedef struct WindowSurface {
     bool in_use;
     bool initialized;
     bool shim_disabled;
+    bool tearing_down;
     bool logged_teardown;
 
     Display *dpy;
@@ -251,10 +252,10 @@ static inline uint64_t mono_now_ns(void) {
 SHIM_INTERNAL extern FaultPoint g_fault_point;
 SHIM_INTERNAL extern int g_fault_at;
 SHIM_INTERNAL extern int g_fault_count;
-SHIM_INTERNAL extern bool g_recreate_fault_armed;
 
 SHIM_INTERNAL bool fault_hit_locked(FaultPoint fp);
 SHIM_INTERNAL bool fault_recreate_hit_locked(FaultPoint fp);
+SHIM_INTERNAL void fault_arm_recreate(void);
 
 #define FAULT_HIT(fp)          (__builtin_expect(g_fault_point == (fp), 0) && fault_hit_locked(fp))
 #define FAULT_RECREATE_HIT(fp) (__builtin_expect(g_fault_point == (fp), 0) && fault_recreate_hit_locked(fp))
@@ -271,7 +272,7 @@ SHIM_INTERNAL bool fault_recreate_hit_locked(FaultPoint fp);
 
 /* src/config_log.c */
 SHIM_INTERNAL extern pthread_once_t g_init_once;
-SHIM_INTERNAL extern pthread_mutex_t g_lock;
+SHIM_INTERNAL extern pthread_mutex_t g_registry_lock;
 SHIM_INTERNAL extern bool g_debug;
 SHIM_INTERNAL extern bool g_disable;
 SHIM_INTERNAL extern bool g_profile;
@@ -318,6 +319,8 @@ SHIM_INTERNAL void init_config_once(void);
 SHIM_INTERNAL void prof_emit_and_reset(WindowSurface *surf, uint64_t now_ns);
 
 /* src/vk_surface.c */
+SHIM_INTERNAL void surf_lock(WindowSurface *surf);
+SHIM_INTERNAL void surf_unlock(WindowSurface *surf);
 SHIM_INTERNAL void record_glx_window_locked(Display *dpy, GLXWindow glx_win, Window x11_win);
 SHIM_INTERNAL bool remove_glx_window_locked(Display *dpy, GLXWindow glx_win, Window *out_x11_win);
 SHIM_INTERNAL Window resolve_x11_window_locked(Display *dpy, GLXDrawable drawable, bool *out_mapped);

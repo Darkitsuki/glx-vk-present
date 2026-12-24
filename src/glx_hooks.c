@@ -192,6 +192,7 @@ static ContextEntry *alloc_context_locked(Display *dpy, GLXContext ctx) {
 /* X11 helpers                                                                */
 /* -------------------------------------------------------------------------- */
 
+static pthread_mutex_t g_xerr_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_x_error_occurred = 0;
 
 static int temp_x_error_handler(Display *dpy, XErrorEvent *ev) {
@@ -203,12 +204,15 @@ static int temp_x_error_handler(Display *dpy, XErrorEvent *ev) {
 
 static bool query_x11_window(Display *dpy, GLXDrawable draw, XWindowAttributes *out_wa) {
     if (!dpy || draw == None) return false;
+    pthread_mutex_lock(&g_xerr_lock);
     g_x_error_occurred = 0;
     int (*old_handler)(Display *, XErrorEvent *) = XSetErrorHandler(temp_x_error_handler);
     Status st = XGetWindowAttributes(dpy, (Window)draw, out_wa);
     XSync(dpy, False);
     XSetErrorHandler(old_handler);
-    return (st != 0 && !g_x_error_occurred);
+    bool ok = (st != 0 && !g_x_error_occurred);
+    pthread_mutex_unlock(&g_xerr_lock);
+    return ok;
 }
 
 static bool query_window_geometry(Display *dpy, Window win, uint32_t *w, uint32_t *h) {
@@ -284,19 +288,24 @@ static GLXPbuffer create_compat_pbuffer(Display *dpy, int screen, GLXContext ctx
 
 __attribute__((destructor))
 static void shim_destructor(void) {
+    pthread_mutex_lock(&g_registry_lock);
     for (int i = 0; i < MAX_SURFACES; i++) {
-        if (g_surfaces[i].in_use && g_surfaces[i].initialized && !g_surfaces[i].logged_teardown) {
+        WindowSurface *s = &g_surfaces[i];
+        surf_lock(s);
+        if (s->in_use && s->initialized && !s->logged_teardown) {
             log_msg("exit summary (win=0x%lx): frames_presented=%lu present_mode=%s resizes=%lu mode_switches=%lu gl_errors=%lu vk_errors=%lu",
-                    (unsigned long)g_surfaces[i].win,
-                    (unsigned long)g_surfaces[i].frames_presented,
-                    present_mode_str(g_surfaces[i].present_mode),
-                    (unsigned long)g_surfaces[i].resize_count,
-                    (unsigned long)g_surfaces[i].mode_switches,
-                    (unsigned long)g_surfaces[i].gl_errors,
-                    (unsigned long)g_surfaces[i].vk_errors);
-            g_surfaces[i].logged_teardown = true;
+                    (unsigned long)s->win,
+                    (unsigned long)s->frames_presented,
+                    present_mode_str(s->present_mode),
+                    (unsigned long)s->resize_count,
+                    (unsigned long)s->mode_switches,
+                    (unsigned long)s->gl_errors,
+                    (unsigned long)s->vk_errors);
+            s->logged_teardown = true;
         }
+        surf_unlock(s);
     }
+    pthread_mutex_unlock(&g_registry_lock);
     log_close();
 }
 
@@ -309,35 +318,44 @@ static void clear_tls_bindings(void) {
     tls_read_drawable = None;
 }
 
+/* Complete teardown of a surface already marked tearing_down=true under g_registry_lock.
+ * Must be called with NO locks held. */
+static void finish_teardown_surface(WindowSurface *surf) {
+    if (!surf) return;
+    surf_lock(surf);
+    teardown_surface_vk_locked(surf);
+    surf_unlock(surf);
 
-static Bool fallback_surface_to_native_locked(Display *dpy, GLXDrawable draw, GLXDrawable read,
-                                              GLXContext ctx, ContextEntry *ce, WindowSurface *surf,
-                                              bool use_context_current, bool mark_surface_disabled,
-                                              const SavedGlxBinding *prev_binding, const char *reason) {
-    log_err("falling back to native GLX (win=0x%lx): %s",
-            surf ? (unsigned long)surf->win : (unsigned long)draw,
-            reason ? reason : "unspecified");
+    pthread_mutex_lock(&g_registry_lock);
+    memset(surf, 0, sizeof(*surf));
+    pthread_mutex_unlock(&g_registry_lock);
+}
 
-    if (ce && ce->has_gl_interop) {
-        destroy_context_gl_interop(ce, true);
-    }
-    if (ce && surf && ce->surf == surf) {
+/* Release one ref_count pin on surf and tear down if unreferenced.
+ * Must be called with NO locks held. */
+static void release_surface_pin(WindowSurface *surf, bool force_free_disabled) {
+    if (!surf) return;
+    WindowSurface *to_destroy = NULL;
+    pthread_mutex_lock(&g_registry_lock);
+    if (surf->ref_count > 0) {
         surf->ref_count--;
-        ce->surf = NULL;
     }
-    if (surf && surf->last_ctx == ctx) {
-        surf->last_ctx = NULL;
+    if (surf->ref_count <= 0 && !surf->tearing_down &&
+        (!surf->shim_disabled || force_free_disabled)) {
+        surf->tearing_down = true;
+        to_destroy = surf;
     }
+    pthread_mutex_unlock(&g_registry_lock);
+    if (to_destroy) {
+        finish_teardown_surface(to_destroy);
+    }
+}
 
-    if (surf) {
-        if (mark_surface_disabled) {
-            surf->shim_disabled = true;
-            teardown_surface_vk_locked(surf);
-        } else if (surf->ref_count <= 0) {
-            teardown_surface_locked(surf);
-        }
-    }
-
+/* Rebind context directly to the real X11 drawable with NO locks held. */
+static Bool fallback_rebind_native_unlocked(Display *dpy, GLXDrawable draw, GLXDrawable read,
+                                            GLXContext ctx, const ContextEntry *ce,
+                                            bool use_context_current,
+                                            const SavedGlxBinding *prev_binding) {
     Bool res = use_context_current
         ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
         : real_glXMakeCurrent(dpy, draw, ctx);
@@ -388,8 +406,6 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
             : real_glXMakeCurrent(dpy, draw, ctx);
     }
 
-    pthread_mutex_lock(&g_lock);
-
     /* Unbinding current context on this thread: never tear down WindowSurface! */
     if (ctx == NULL || draw == None) {
         Bool res = use_context_current
@@ -398,22 +414,26 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         if (res) {
             clear_tls_bindings();
         }
-        pthread_mutex_unlock(&g_lock);
         return res;
     }
 
-    /* Resolve GLX 1.3 GLXWindow -> underlying X11 Window */
+    /* Resolve GLX 1.3 GLXWindow -> underlying X11 Window under brief registry lock */
     bool draw_mapped = false;
     bool read_mapped = false;
+    pthread_mutex_lock(&g_registry_lock);
     Window x11_draw = resolve_x11_window_locked(dpy, draw, &draw_mapped);
     Window x11_read = resolve_x11_window_locked(dpy, read, &read_mapped);
+    pthread_mutex_unlock(&g_registry_lock);
     bool draw_eq_read = (draw == read) || (x11_draw == x11_read);
 
     /* Only intercept when draw == read and resolved drawable is a real X11 Window */
     XWindowAttributes wa;
     bool is_x11_win = draw_eq_read && query_x11_window(dpy, (GLXDrawable)x11_draw, &wa);
     if (!is_x11_win) {
-        if (should_log_passthrough_locked(draw, read)) {
+        pthread_mutex_lock(&g_registry_lock);
+        bool do_log = should_log_passthrough_locked(draw, read);
+        pthread_mutex_unlock(&g_registry_lock);
+        if (do_log) {
             log_msg("make_current passthrough: draw=0x%lx (glxwin_mapped=%s -> x11=0x%lx) read=0x%lx (glxwin_mapped=%s -> x11=0x%lx) draw_eq_read=%s",
                     (unsigned long)draw, draw_mapped ? "yes" : "no", (unsigned long)x11_draw,
                     (unsigned long)read, read_mapped ? "yes" : "no", (unsigned long)x11_read,
@@ -425,7 +445,6 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         if (res) {
             clear_tls_bindings();
         }
-        pthread_mutex_unlock(&g_lock);
         return res;
     }
 
@@ -435,60 +454,76 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
                 (unsigned long)draw, (unsigned long)win);
     }
 
-    /* If shim was previously disabled for this window, bypass Vulkan directly */
+    /* Check shim_disabled and find/allocate ContextEntry under brief registry lock */
+    pthread_mutex_lock(&g_registry_lock);
     WindowSurface *existing_surf = find_surface_locked(dpy, win);
     if (existing_surf && existing_surf->shim_disabled) {
+        ContextEntry *existing_ce = find_context_locked(ctx);
+        if (existing_ce && existing_ce->surf == existing_surf) {
+            existing_surf->ref_count--;
+            existing_ce->surf = NULL;
+        }
+        surf_lock(existing_surf);
+        if (existing_surf->last_ctx == ctx) {
+            existing_surf->last_ctx = NULL;
+        }
+        surf_unlock(existing_surf);
+        pthread_mutex_unlock(&g_registry_lock);
+
         Bool res = use_context_current
             ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
             : real_glXMakeCurrent(dpy, draw, ctx);
         if (res) {
             clear_tls_bindings();
-            ContextEntry *existing_ce = find_context_locked(ctx);
             if (existing_ce) {
                 if (existing_ce->has_gl_interop) {
                     destroy_context_gl_interop(existing_ce, true);
                 }
-                if (existing_ce->surf == existing_surf) {
-                    existing_surf->ref_count--;
-                    existing_ce->surf = NULL;
-                }
-                if (existing_surf->last_ctx == ctx) {
-                    existing_surf->last_ctx = NULL;
-                }
                 restore_native_gl_state(existing_ce);
             }
         }
-        pthread_mutex_unlock(&g_lock);
         return res;
     }
 
-    int screen = wa.screen ? XScreenNumberOfScreen(wa.screen) : DefaultScreen(dpy);
-    uint32_t win_w = wa.width > 0 ? (uint32_t)wa.width : 1;
-    uint32_t win_h = wa.height > 0 ? (uint32_t)wa.height : 1;
-
-    /* Find or create ContextEntry & its 1x1 compatible pbuffer */
+    bool created_ce = false;
     ContextEntry *ce = find_context_locked(ctx);
     if (!ce) {
         ce = alloc_context_locked(dpy, ctx);
         if (!ce) {
+            pthread_mutex_unlock(&g_registry_lock);
             log_err("context table full; falling back to native GLX");
             Bool res = use_context_current
                 ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
                 : real_glXMakeCurrent(dpy, draw, ctx);
             if (res) clear_tls_bindings();
-            pthread_mutex_unlock(&g_lock);
             return res;
         }
-        ce->pbuf = create_compat_pbuffer(dpy, screen, ctx);
-        if (ce->pbuf == None) {
-            memset(ce, 0, sizeof(*ce));
+        created_ce = true;
+    }
+    GLXPbuffer pbuf = ce->pbuf;
+    pthread_mutex_unlock(&g_registry_lock);
+
+    int screen = wa.screen ? XScreenNumberOfScreen(wa.screen) : DefaultScreen(dpy);
+    uint32_t win_w = wa.width > 0 ? (uint32_t)wa.width : 1;
+    uint32_t win_h = wa.height > 0 ? (uint32_t)wa.height : 1;
+
+    /* Create compatible 1x1 pbuffer outside g_registry_lock */
+    if (pbuf == None) {
+        pbuf = create_compat_pbuffer(dpy, screen, ctx);
+        pthread_mutex_lock(&g_registry_lock);
+        if (pbuf == None) {
+            if (created_ce && ce->pbuf == None) {
+                memset(ce, 0, sizeof(*ce));
+            }
+            pthread_mutex_unlock(&g_registry_lock);
             Bool res = use_context_current
                 ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
                 : real_glXMakeCurrent(dpy, draw, ctx);
             if (res) clear_tls_bindings();
-            pthread_mutex_unlock(&g_lock);
             return res;
         }
+        ce->pbuf = pbuf;
+        pthread_mutex_unlock(&g_registry_lock);
     }
 
     /* Capture prior GLX binding before switching context onto offscreen pbuffer */
@@ -504,41 +539,74 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         .tls_read_drawable = tls_read_drawable
     };
 
-    /* Bind context to its offscreen 1x1 pbuffer */
+    /* Bind context to its offscreen 1x1 pbuffer with NO locks held */
     Bool ok = use_context_current
-        ? real_glXMakeContextCurrent(dpy, ce->pbuf, ce->pbuf, ctx)
-        : real_glXMakeCurrent(dpy, ce->pbuf, ctx);
+        ? real_glXMakeContextCurrent(dpy, pbuf, pbuf, ctx)
+        : real_glXMakeCurrent(dpy, pbuf, ctx);
     if (!ok) {
         log_err("glXMakeCurrent(pbuffer) failed; falling back to native GLX");
         Bool res = use_context_current
             ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
             : real_glXMakeCurrent(dpy, draw, ctx);
         if (res) clear_tls_bindings();
-        pthread_mutex_unlock(&g_lock);
         return res;
     }
 
     resolve_gl_ext_procs();
 
-    /* Find or create WindowSurface */
-    WindowSurface *surf = existing_surf ? existing_surf : alloc_surface_locked(dpy, win);
+    /* Find or allocate WindowSurface and pin it (ref_count++) under g_registry_lock */
+    pthread_mutex_lock(&g_registry_lock);
+    WindowSurface *surf = find_surface_locked(dpy, win);
+    if (surf && surf->shim_disabled) {
+        if (ce->surf == surf) {
+            surf->ref_count--;
+            ce->surf = NULL;
+        }
+        pthread_mutex_unlock(&g_registry_lock);
+        if (ce->has_gl_interop) {
+            destroy_context_gl_interop(ce, true);
+        }
+        return fallback_rebind_native_unlocked(dpy, draw, read, ctx, ce,
+                                               use_context_current, &prev_binding);
+    }
     if (!surf) {
-        Bool res = fallback_surface_to_native_locked(
-            dpy, draw, read, ctx, ce, NULL, use_context_current, false,
-            &prev_binding, "surface table full"
-        );
-        pthread_mutex_unlock(&g_lock);
-        return res;
+        surf = alloc_surface_locked(dpy, win);
+    }
+    if (!surf) {
+        pthread_mutex_unlock(&g_registry_lock);
+        log_err("falling back to native GLX (win=0x%lx): surface table full", (unsigned long)win);
+        if (ce->has_gl_interop) {
+            destroy_context_gl_interop(ce, true);
+        }
+        return fallback_rebind_native_unlocked(dpy, draw, read, ctx, ce,
+                                               use_context_current, &prev_binding);
+    }
+    surf->ref_count++; /* Temporary pin for this make_current_common call */
+    pthread_mutex_unlock(&g_registry_lock);
+
+    /* Perform Vulkan init / handoff / GL interop sync under per-surface lock ONLY */
+    const char *mc_fail_reason = NULL;
+    uint32_t sc_w = 0, sc_h = 0;
+    surf_lock(surf);
+    if (surf->shim_disabled) {
+        surf_unlock(surf);
+        if (ce->has_gl_interop) {
+            destroy_context_gl_interop(ce, true);
+        }
+        pthread_mutex_lock(&g_registry_lock);
+        if (surf->ref_count > 0) surf->ref_count--; /* release temp pin */
+        if (ce->surf == surf) {
+            if (surf->ref_count > 0) surf->ref_count--;
+            ce->surf = NULL;
+        }
+        pthread_mutex_unlock(&g_registry_lock);
+        return fallback_rebind_native_unlocked(dpy, draw, read, ctx, ce,
+                                               use_context_current, &prev_binding);
     }
 
     if (!surf->initialized) {
         if (!init_vulkan_surface(surf, win_w, win_h)) {
-            Bool res = fallback_surface_to_native_locked(
-                dpy, draw, read, ctx, ce, surf, use_context_current, true,
-                &prev_binding, "Vulkan surface init failed"
-            );
-            pthread_mutex_unlock(&g_lock);
-            return res;
+            mc_fail_reason = "Vulkan surface init failed";
         }
     } else if (surf->last_ctx != NULL && surf->last_ctx != ctx) {
         /* Different GLXContext attaching to an active WindowSurface:
@@ -549,45 +617,78 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         destroy_vk_interop_ring(surf);
         if (FAULT_HIT(FP_HANDOFF_RING_REFRESH) ||
             !create_vk_interop_ring(surf, surf->sc_width, surf->sc_height)) {
-            Bool res = fallback_surface_to_native_locked(
-                dpy, draw, read, ctx, ce, surf, use_context_current, true,
-                &prev_binding, "interop ring refresh failed on context handoff"
-            );
-            pthread_mutex_unlock(&g_lock);
-            return res;
+            mc_fail_reason = "interop ring refresh failed on context handoff";
         }
     }
 
-    /* Sync GL interop objects BEFORE mutating ce->surf refcounts */
-    if (!ce->has_gl_interop || ce->surface_gen != surf->interop_gen) {
-        if (FAULT_HIT(FP_SYNC_INTEROP_MAKECURRENT) || !sync_context_interop(ce, surf)) {
-            Bool res = fallback_surface_to_native_locked(
-                dpy, draw, read, ctx, ce, surf, use_context_current, true,
-                &prev_binding, "sync_context_interop failed in make_current"
-            );
-            pthread_mutex_unlock(&g_lock);
-            return res;
-        }
-    } else {
-        /* Same context & generation (e.g., cross-thread handoff): zero recreation! */
-        bind_logical_fbos_for_context(ce, surf);
-        log_msg("rebound existing context %p to win=0x%lx (slot=%u, zero swapchain churn)",
-                (void *)ctx, (unsigned long)win, surf->cur);
-    }
-
-    /* Update surface reference count only after interop is cleanly synced */
-    if (ce->surf != surf) {
-        if (ce->surf) {
-            ce->surf->ref_count--;
-            if (ce->surf->ref_count <= 0 && !ce->surf->shim_disabled) {
-                teardown_surface_locked(ce->surf);
+    if (!mc_fail_reason) {
+        /* Sync GL interop objects BEFORE mutating ce->surf refcounts */
+        if (!ce->has_gl_interop || ce->surface_gen != surf->interop_gen) {
+            if (FAULT_HIT(FP_SYNC_INTEROP_MAKECURRENT) || !sync_context_interop(ce, surf)) {
+                mc_fail_reason = "sync_context_interop failed in make_current";
             }
+        } else {
+            /* Same context & generation (e.g., cross-thread handoff): zero recreation! */
+            bind_logical_fbos_for_context(ce, surf);
+            log_msg("rebound existing context %p to win=0x%lx (slot=%u, zero swapchain churn)",
+                    (void *)ctx, (unsigned long)win, surf->cur);
         }
-        ce->surf = surf;
-        surf->ref_count++;
+    }
+
+    if (mc_fail_reason) {
+        log_err("falling back to native GLX (win=0x%lx): %s",
+                (unsigned long)surf->win, mc_fail_reason);
+        if (ce->has_gl_interop) {
+            destroy_context_gl_interop(ce, true);
+        }
+        if (surf->last_ctx == ctx) {
+            surf->last_ctx = NULL;
+        }
+        surf->shim_disabled = true;
+        teardown_surface_vk_locked(surf);
+        surf_unlock(surf);
+
+        /* Release temp pin and detach ce->surf under g_registry_lock (strict lock order) */
+        pthread_mutex_lock(&g_registry_lock);
+        if (surf->ref_count > 0) surf->ref_count--; /* release temp pin */
+        if (ce->surf == surf) {
+            if (surf->ref_count > 0) surf->ref_count--;
+            ce->surf = NULL;
+        }
+        pthread_mutex_unlock(&g_registry_lock);
+
+        return fallback_rebind_native_unlocked(dpy, draw, read, ctx, ce,
+                                               use_context_current, &prev_binding);
     }
 
     surf->last_ctx = ctx;
+    sc_w = surf->sc_width;
+    sc_h = surf->sc_height;
+    surf_unlock(surf);
+
+    /* Commit ce->surf ownership & reconcile temp pin under g_registry_lock */
+    WindowSurface *old_surf_to_destroy = NULL;
+    pthread_mutex_lock(&g_registry_lock);
+    if (ce->surf != surf) {
+        WindowSurface *old_surf = ce->surf;
+        ce->surf = surf; /* Temp pin transfers into ce->surf's permanent reference */
+        if (old_surf) {
+            if (old_surf->ref_count > 0) old_surf->ref_count--;
+            if (old_surf->ref_count <= 0 && !old_surf->shim_disabled && !old_surf->tearing_down) {
+                old_surf->tearing_down = true;
+                old_surf_to_destroy = old_surf;
+            }
+        }
+    } else {
+        /* ce->surf already owned a reference; release the extra temp pin */
+        if (surf->ref_count > 0) surf->ref_count--;
+    }
+    pthread_mutex_unlock(&g_registry_lock);
+
+    if (old_surf_to_destroy) {
+        finish_teardown_surface(old_surf_to_destroy);
+    }
+
     tls_ctx = ce;
     tls_draw_surf = surf;
     tls_read_surf = surf;
@@ -595,8 +696,8 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
     tls_read_drawable = read;
 
     if (!ce->viewport_initialized) {
-        if (real_glViewport) real_glViewport(0, 0, (GLsizei)surf->sc_width, (GLsizei)surf->sc_height);
-        if (real_glScissor) real_glScissor(0, 0, (GLsizei)surf->sc_width, (GLsizei)surf->sc_height);
+        if (real_glViewport) real_glViewport(0, 0, (GLsizei)sc_w, (GLsizei)sc_h);
+        if (real_glScissor) real_glScissor(0, 0, (GLsizei)sc_w, (GLsizei)sc_h);
         ce->viewport_initialized = true;
     }
 
@@ -604,11 +705,10 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         GLenum ge = real_glGetError();
         if (ge != GL_NO_ERROR) {
             log_err("post-MakeCurrent GL error 0x%x", ge);
-            surf->gl_errors++;
+            __atomic_fetch_add(&surf->gl_errors, 1, __ATOMIC_RELAXED);
         }
     }
 
-    pthread_mutex_unlock(&g_lock);
     return True;
 }
 
@@ -623,9 +723,9 @@ GLXWindow glXCreateWindow(Display *dpy, GLXFBConfig config, Window win, const in
 
     GLXWindow glx_win = real_glXCreateWindow(dpy, config, win, attrib_list);
     if (!g_disable && glx_win != None) {
-        pthread_mutex_lock(&g_lock);
+        pthread_mutex_lock(&g_registry_lock);
         record_glx_window_locked(dpy, glx_win, win);
-        pthread_mutex_unlock(&g_lock);
+        pthread_mutex_unlock(&g_registry_lock);
         log_msg("glXCreateWindow: mapped GLXWindow 0x%lx -> X11 Window 0x%lx",
                 (unsigned long)glx_win, (unsigned long)win);
     }
@@ -637,17 +737,22 @@ void glXDestroyWindow(Display *dpy, GLXWindow win) {
     if (!real_glXDestroyWindow) resolve_core_syms();
 
     if (!g_disable && win != None) {
-        pthread_mutex_lock(&g_lock);
         Window x11_win = None;
+        WindowSurface *to_destroy = NULL;
+        pthread_mutex_lock(&g_registry_lock);
         if (remove_glx_window_locked(dpy, win, &x11_win)) {
             log_msg("glXDestroyWindow: unmapped GLXWindow 0x%lx (X11 Window 0x%lx)",
                     (unsigned long)win, (unsigned long)x11_win);
             WindowSurface *surf = find_surface_locked(dpy, x11_win);
-            if (surf && surf->ref_count <= 0) {
-                teardown_surface_locked(surf);
+            if (surf && surf->ref_count <= 0 && !surf->tearing_down) {
+                surf->tearing_down = true;
+                to_destroy = surf;
             }
         }
-        pthread_mutex_unlock(&g_lock);
+        pthread_mutex_unlock(&g_registry_lock);
+        if (to_destroy) {
+            finish_teardown_surface(to_destroy);
+        }
     }
 
     if (real_glXDestroyWindow) {
@@ -685,52 +790,57 @@ void glXDestroyContext(Display *dpy, GLXContext ctx) {
     pthread_once(&g_init_once, init_shim_once);
 
     if (!g_disable && ctx != NULL) {
-        pthread_mutex_lock(&g_lock);
+        ContextEntry local_ce;
+        bool found = false;
+        bool is_cur_on_this_thread = false;
+
+        pthread_mutex_lock(&g_registry_lock);
         ContextEntry *ce = find_context_locked(ctx);
         if (ce) {
-            WindowSurface *surf = ce->surf;
-            bool is_cur_on_this_thread = (tls_ctx == ce);
-            bool temp_bound = false;
+            found = true;
+            is_cur_on_this_thread = (tls_ctx == ce);
+            local_ce = *ce;
+            memset(ce, 0, sizeof(*ce));
+        }
+        pthread_mutex_unlock(&g_registry_lock);
 
-            if (surf && surf->device != VK_NULL_HANDLE) {
-                vkDeviceWaitIdle(surf->device);
+        if (found) {
+            WindowSurface *surf = local_ce.surf;
+
+            if (surf) {
+                surf_lock(surf);
+                if (surf->device != VK_NULL_HANDLE) {
+                    vkDeviceWaitIdle(surf->device);
+                }
+                if (surf->last_ctx == ctx) {
+                    surf->last_ctx = NULL;
+                }
+                surf_unlock(surf);
             }
 
             if (is_cur_on_this_thread) {
-                destroy_context_gl_interop(ce, true);
+                destroy_context_gl_interop(&local_ce, true);
                 if (real_glXMakeCurrent) real_glXMakeCurrent(dpy, None, NULL);
-                tls_ctx = NULL;
-                tls_draw_surf = NULL;
-                tls_read_surf = NULL;
-                tls_draw_drawable = None;
-                tls_read_drawable = None;
-            } else if (ce->has_gl_interop && ce->pbuf != None && real_glXMakeCurrent) {
-                if (real_glXMakeCurrent(dpy, ce->pbuf, ctx)) {
-                    temp_bound = true;
-                    destroy_context_gl_interop(ce, true);
+                clear_tls_bindings();
+            } else if (local_ce.has_gl_interop && local_ce.pbuf != None && real_glXMakeCurrent) {
+                if (real_glXMakeCurrent(dpy, local_ce.pbuf, ctx)) {
+                    destroy_context_gl_interop(&local_ce, true);
                     real_glXMakeCurrent(dpy, None, NULL);
                 } else {
-                    destroy_context_gl_interop(ce, false);
+                    destroy_context_gl_interop(&local_ce, false);
                 }
             } else {
-                destroy_context_gl_interop(ce, false);
+                destroy_context_gl_interop(&local_ce, false);
             }
-            (void)temp_bound;
 
-            if (ce->pbuf != None && real_glXDestroyPbuffer) {
-                real_glXDestroyPbuffer(dpy, ce->pbuf);
+            if (local_ce.pbuf != None && real_glXDestroyPbuffer) {
+                real_glXDestroyPbuffer(dpy, local_ce.pbuf);
             }
 
             if (surf) {
-                if (surf->last_ctx == ctx) surf->last_ctx = NULL;
-                surf->ref_count--;
-                if (surf->ref_count <= 0 && !surf->shim_disabled) {
-                    teardown_surface_locked(surf);
-                }
+                release_surface_pin(surf, false);
             }
-            memset(ce, 0, sizeof(*ce));
         }
-        pthread_mutex_unlock(&g_lock);
     }
 
     if (real_glXDestroyContext) {
@@ -744,21 +854,32 @@ void glXSwapIntervalEXT(Display *dpy, GLXDrawable drawable, int interval) {
         if (real_glXSwapIntervalEXT) real_glXSwapIntervalEXT(dpy, drawable, interval);
         return;
     }
-    pthread_mutex_lock(&g_lock);
+
+    pthread_mutex_lock(&g_registry_lock);
     Window x11_win = resolve_x11_window_locked(dpy, drawable, NULL);
     WindowSurface *surf = find_surface_locked(dpy, x11_win);
     if (!surf) surf = tls_draw_surf;
-    bool forward_native = (!surf || surf->shim_disabled || !surf->initialized);
-    if (forward_native) {
-        if (!surf) {
-            g_pending_swap_interval = (interval == 0) ? 0 : (interval < 0 ? 1 : interval);
-        }
-        pthread_mutex_unlock(&g_lock);
+    if (!surf || surf->tearing_down) {
+        int norm = (interval == 0) ? 0 : (interval < 0 ? 1 : interval);
+        __atomic_store_n(&g_pending_swap_interval, norm, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_registry_lock);
         if (real_glXSwapIntervalEXT) real_glXSwapIntervalEXT(dpy, drawable, interval);
         return;
     }
-    apply_swap_interval_locked(surf, interval);
-    pthread_mutex_unlock(&g_lock);
+    surf->ref_count++; /* pin while applying swap interval */
+    pthread_mutex_unlock(&g_registry_lock);
+
+    surf_lock(surf);
+    bool forward_native = (surf->shim_disabled || !surf->initialized);
+    if (!forward_native) {
+        apply_swap_interval_locked(surf, interval);
+    }
+    surf_unlock(surf);
+
+    release_surface_pin(surf, false);
+    if (forward_native && real_glXSwapIntervalEXT) {
+        real_glXSwapIntervalEXT(dpy, drawable, interval);
+    }
 }
 
 int glXSwapIntervalMESA(unsigned int interval) {
@@ -766,18 +887,29 @@ int glXSwapIntervalMESA(unsigned int interval) {
     if (g_disable) {
         return real_glXSwapIntervalMESA ? real_glXSwapIntervalMESA(interval) : 0;
     }
-    pthread_mutex_lock(&g_lock);
+
+    pthread_mutex_lock(&g_registry_lock);
     WindowSurface *surf = tls_draw_surf;
-    bool forward_native = (!surf || surf->shim_disabled || !surf->initialized);
-    if (forward_native) {
-        if (!surf) {
-            g_pending_swap_interval = (interval == 0) ? 0 : (int)interval;
-        }
-        pthread_mutex_unlock(&g_lock);
+    if (!surf || !surf->in_use || surf->tearing_down) {
+        int norm = (interval == 0) ? 0 : (int)interval;
+        __atomic_store_n(&g_pending_swap_interval, norm, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_registry_lock);
         return real_glXSwapIntervalMESA ? real_glXSwapIntervalMESA(interval) : 0;
     }
-    apply_swap_interval_locked(surf, (int)interval);
-    pthread_mutex_unlock(&g_lock);
+    surf->ref_count++;
+    pthread_mutex_unlock(&g_registry_lock);
+
+    surf_lock(surf);
+    bool forward_native = (surf->shim_disabled || !surf->initialized);
+    if (!forward_native) {
+        apply_swap_interval_locked(surf, (int)interval);
+    }
+    surf_unlock(surf);
+
+    release_surface_pin(surf, false);
+    if (forward_native) {
+        return real_glXSwapIntervalMESA ? real_glXSwapIntervalMESA(interval) : 0;
+    }
     return 0;
 }
 
@@ -786,18 +918,29 @@ int glXSwapIntervalSGI(int interval) {
     if (g_disable) {
         return real_glXSwapIntervalSGI ? real_glXSwapIntervalSGI(interval) : 0;
     }
-    pthread_mutex_lock(&g_lock);
+
+    pthread_mutex_lock(&g_registry_lock);
     WindowSurface *surf = tls_draw_surf;
-    bool forward_native = (!surf || surf->shim_disabled || !surf->initialized);
-    if (forward_native) {
-        if (!surf) {
-            g_pending_swap_interval = (interval == 0) ? 0 : (interval < 0 ? 1 : interval);
-        }
-        pthread_mutex_unlock(&g_lock);
+    if (!surf || !surf->in_use || surf->tearing_down) {
+        int norm = (interval == 0) ? 0 : (interval < 0 ? 1 : interval);
+        __atomic_store_n(&g_pending_swap_interval, norm, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_registry_lock);
         return real_glXSwapIntervalSGI ? real_glXSwapIntervalSGI(interval) : 0;
     }
-    apply_swap_interval_locked(surf, interval);
-    pthread_mutex_unlock(&g_lock);
+    surf->ref_count++;
+    pthread_mutex_unlock(&g_registry_lock);
+
+    surf_lock(surf);
+    bool forward_native = (surf->shim_disabled || !surf->initialized);
+    if (!forward_native) {
+        apply_swap_interval_locked(surf, interval);
+    }
+    surf_unlock(surf);
+
+    release_surface_pin(surf, false);
+    if (forward_native) {
+        return real_glXSwapIntervalSGI ? real_glXSwapIntervalSGI(interval) : 0;
+    }
     return 0;
 }
 
@@ -816,16 +959,19 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable) {
         return;
     }
 
-    pthread_mutex_lock(&g_lock);
-
-    Window x11_draw = (drawable == tls_draw_drawable)
-        ? surf->win
-        : resolve_x11_window_locked(dpy, drawable, NULL);
+    Window x11_draw = surf->win;
+    if (drawable != tls_draw_drawable) {
+        pthread_mutex_lock(&g_registry_lock);
+        x11_draw = resolve_x11_window_locked(dpy, drawable, NULL);
+        pthread_mutex_unlock(&g_registry_lock);
+    }
     if (x11_draw != surf->win) {
-        pthread_mutex_unlock(&g_lock);
         real_glXSwapBuffers(dpy, drawable);
         return;
     }
+
+    /* Hot path: acquire ONLY per-surface lock (never g_registry_lock!) */
+    surf_lock(surf);
 
     const char *fallback_reason = NULL;
 
@@ -905,7 +1051,7 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable) {
         if (fi_zero_geom || !query_window_geometry(dpy, surf->win, &win_w, &win_h) ||
             win_w == 0 || win_h == 0) {
             /* Transient skip: vk_fence[cur] is still SIGNALED and gl_sem_gl_done[cur] untouched. */
-            pthread_mutex_unlock(&g_lock);
+            surf_unlock(surf);
             return;
         }
 
@@ -918,13 +1064,13 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable) {
                     goto swap_fallback;
                 }
                 /* Non-fatal transient skip (e.g., 0x0 extent before vkCreateSwapchainKHR) */
-                pthread_mutex_unlock(&g_lock);
+                surf_unlock(surf);
                 return;
             }
         } else {
             /* Bounded OUT_OF_DATE retry exhausted while swapchain still valid: transient skip. */
             if (surf->swapchain != VK_NULL_HANDLE) {
-                pthread_mutex_unlock(&g_lock);
+                surf_unlock(surf);
                 return;
             }
             surf->vk_errors++;
@@ -1120,7 +1266,7 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable) {
         (FAULT_IS(FP_RECREATE_CREATE_SC_FAIL) || FAULT_IS(FP_RECREATE_SYNC_INTEROP_FAIL)) &&
         surf->frames_presented == (uint64_t)g_fault_at) {
         need_recreate = true;
-        g_recreate_fault_armed = true;
+        fault_arm_recreate();
     }
 #endif
     uint32_t resize_w = 0, resize_h = 0;
@@ -1183,18 +1329,36 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable) {
         }
     }
 
-    pthread_mutex_unlock(&g_lock);
+    surf_unlock(surf);
     return;
 
 swap_fallback: {
+    log_err("falling back to native GLX (win=0x%lx): %s",
+            (unsigned long)surf->win, fallback_reason ? fallback_reason : "swap failure");
+    if (ce->has_gl_interop) {
+        destroy_context_gl_interop(ce, true);
+    }
+    if (surf->last_ctx == ce->ctx) {
+        surf->last_ctx = NULL;
+    }
+    surf->shim_disabled = true;
+    teardown_surface_vk_locked(surf);
+    surf_unlock(surf);
+
+    /* Release surf_lock BEFORE acquiring g_registry_lock (strict lock order!) */
+    pthread_mutex_lock(&g_registry_lock);
+    if (ce->surf == surf) {
+        if (surf->ref_count > 0) surf->ref_count--;
+        ce->surf = NULL;
+    }
+    pthread_mutex_unlock(&g_registry_lock);
+
     GLXDrawable draw_d = (tls_draw_drawable != None) ? tls_draw_drawable : drawable;
     GLXDrawable read_d = (tls_read_drawable != None) ? tls_read_drawable : drawable;
     bool use_ctx_cur = (draw_d != read_d);
-    Bool rebound = fallback_surface_to_native_locked(
-        dpy, draw_d, read_d, ce->ctx, ce, surf,
-        use_ctx_cur, true, NULL, fallback_reason ? fallback_reason : "swap failure"
+    Bool rebound = fallback_rebind_native_unlocked(
+        dpy, draw_d, read_d, ce->ctx, ce, use_ctx_cur, NULL
     );
-    pthread_mutex_unlock(&g_lock);
     if (rebound && real_glXSwapBuffers) {
         real_glXSwapBuffers(dpy, drawable);
     }

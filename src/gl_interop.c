@@ -29,38 +29,46 @@ SHIM_INTERNAL PFNGLSIGNALSEMAPHOREEXTPROC          real_glSignalSemaphoreEXT;
 SHIM_INTERNAL PFNGLWAITSEMAPHOREEXTPROC            real_glWaitSemaphoreEXT;
 SHIM_INTERNAL PFNGLGETUNSIGNEDBYTEI_VEXTPROC       real_glGetUnsignedBytei_vEXT;
 
-SHIM_INTERNAL void resolve_gl_ext_procs(void) {
-    if (real_glBindFramebuffer) return;
-    tls_in_dlsym++;
-    real_glBindFramebuffer                        = (PFNGLBINDFRAMEBUFFERPROC)resolve_gl_sym("glBindFramebuffer");
-    real_glBindFramebufferEXT                     = (PFNGLBINDFRAMEBUFFEREXTPROC)resolve_gl_sym("glBindFramebufferEXT");
-    real_glGenFramebuffers                        = (PFNGLGENFRAMEBUFFERSPROC)resolve_gl_sym("glGenFramebuffers");
-    real_glDeleteFramebuffers                     = (PFNGLDELETEFRAMEBUFFERSPROC)resolve_gl_sym("glDeleteFramebuffers");
-    real_glFramebufferTexture2D                   = (PFNGLFRAMEBUFFERTEXTURE2DPROC)resolve_gl_sym("glFramebufferTexture2D");
-    real_glFramebufferRenderbuffer                = (PFNGLFRAMEBUFFERRENDERBUFFERPROC)resolve_gl_sym("glFramebufferRenderbuffer");
-    real_glCheckFramebufferStatus                 = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)resolve_gl_sym("glCheckFramebufferStatus");
-    real_glGenRenderbuffers                       = (PFNGLGENRENDERBUFFERSPROC)resolve_gl_sym("glGenRenderbuffers");
-    real_glDeleteRenderbuffers                    = (PFNGLDELETERENDERBUFFERSPROC)resolve_gl_sym("glDeleteRenderbuffers");
-    real_glBindRenderbuffer                       = (PFNGLBINDRENDERBUFFERPROC)resolve_gl_sym("glBindRenderbuffer");
-    real_glRenderbufferStorage                    = (PFNGLRENDERBUFFERSTORAGEPROC)resolve_gl_sym("glRenderbufferStorage");
-    real_glDrawBuffers                            = (PFNGLDRAWBUFFERSPROC)resolve_gl_sym("glDrawBuffers");
-    real_glDrawBuffersARB                         = (PFNGLDRAWBUFFERSARBPROC)resolve_gl_sym("glDrawBuffersARB");
-    real_glGetFramebufferAttachmentParameteriv    = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC)resolve_gl_sym("glGetFramebufferAttachmentParameteriv");
-    real_glGetFramebufferAttachmentParameterivEXT = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVEXTPROC)resolve_gl_sym("glGetFramebufferAttachmentParameterivEXT");
+static int g_gl_ext_resolved = 0;
+static pthread_mutex_t g_ext_proc_lock = PTHREAD_MUTEX_INITIALIZER;
 
-    real_glCreateMemoryObjectsEXT     = (PFNGLCREATEMEMORYOBJECTSEXTPROC)resolve_gl_sym("glCreateMemoryObjectsEXT");
-    real_glDeleteMemoryObjectsEXT     = (PFNGLDELETEMEMORYOBJECTSEXTPROC)resolve_gl_sym("glDeleteMemoryObjectsEXT");
-    real_glMemoryObjectParameterivEXT = (PFNGLMEMORYOBJECTPARAMETERIVEXTPROC)resolve_gl_sym("glMemoryObjectParameterivEXT");
-    real_glImportMemoryFdEXT          = (PFNGLIMPORTMEMORYFDEXTPROC)resolve_gl_sym("glImportMemoryFdEXT");
-    real_glTextureStorageMem2DEXT     = (PFNGLTEXTURESTORAGEMEM2DEXTPROC)resolve_gl_sym("glTextureStorageMem2DEXT");
-    real_glTexStorageMem2DEXT         = (PFNGLTEXSTORAGEMEM2DEXTPROC)resolve_gl_sym("glTexStorageMem2DEXT");
-    real_glGenSemaphoresEXT           = (PFNGLGENSEMAPHORESEXTPROC)resolve_gl_sym("glGenSemaphoresEXT");
-    real_glDeleteSemaphoresEXT        = (PFNGLDELETESEMAPHORESEXTPROC)resolve_gl_sym("glDeleteSemaphoresEXT");
-    real_glImportSemaphoreFdEXT       = (PFNGLIMPORTSEMAPHOREFDEXTPROC)resolve_gl_sym("glImportSemaphoreFdEXT");
-    real_glSignalSemaphoreEXT         = (PFNGLSIGNALSEMAPHOREEXTPROC)resolve_gl_sym("glSignalSemaphoreEXT");
-    real_glWaitSemaphoreEXT           = (PFNGLWAITSEMAPHOREEXTPROC)resolve_gl_sym("glWaitSemaphoreEXT");
-    real_glGetUnsignedBytei_vEXT      = (PFNGLGETUNSIGNEDBYTEI_VEXTPROC)resolve_gl_sym("glGetUnsignedBytei_vEXT");
-    tls_in_dlsym--;
+SHIM_INTERNAL void resolve_gl_ext_procs(void) {
+    if (__atomic_load_n(&g_gl_ext_resolved, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_ext_proc_lock);
+    if (!__atomic_load_n(&g_gl_ext_resolved, __ATOMIC_RELAXED)) {
+        tls_in_dlsym++;
+        real_glBindFramebuffer                        = (PFNGLBINDFRAMEBUFFERPROC)resolve_gl_sym("glBindFramebuffer");
+        real_glBindFramebufferEXT                     = (PFNGLBINDFRAMEBUFFEREXTPROC)resolve_gl_sym("glBindFramebufferEXT");
+        real_glGenFramebuffers                        = (PFNGLGENFRAMEBUFFERSPROC)resolve_gl_sym("glGenFramebuffers");
+        real_glDeleteFramebuffers                     = (PFNGLDELETEFRAMEBUFFERSPROC)resolve_gl_sym("glDeleteFramebuffers");
+        real_glFramebufferTexture2D                   = (PFNGLFRAMEBUFFERTEXTURE2DPROC)resolve_gl_sym("glFramebufferTexture2D");
+        real_glFramebufferRenderbuffer                = (PFNGLFRAMEBUFFERRENDERBUFFERPROC)resolve_gl_sym("glFramebufferRenderbuffer");
+        real_glCheckFramebufferStatus                 = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)resolve_gl_sym("glCheckFramebufferStatus");
+        real_glGenRenderbuffers                       = (PFNGLGENRENDERBUFFERSPROC)resolve_gl_sym("glGenRenderbuffers");
+        real_glDeleteRenderbuffers                    = (PFNGLDELETERENDERBUFFERSPROC)resolve_gl_sym("glDeleteRenderbuffers");
+        real_glBindRenderbuffer                       = (PFNGLBINDRENDERBUFFERPROC)resolve_gl_sym("glBindRenderbuffer");
+        real_glRenderbufferStorage                    = (PFNGLRENDERBUFFERSTORAGEPROC)resolve_gl_sym("glRenderbufferStorage");
+        real_glDrawBuffers                            = (PFNGLDRAWBUFFERSPROC)resolve_gl_sym("glDrawBuffers");
+        real_glDrawBuffersARB                         = (PFNGLDRAWBUFFERSARBPROC)resolve_gl_sym("glDrawBuffersARB");
+        real_glGetFramebufferAttachmentParameteriv    = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC)resolve_gl_sym("glGetFramebufferAttachmentParameteriv");
+        real_glGetFramebufferAttachmentParameterivEXT = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVEXTPROC)resolve_gl_sym("glGetFramebufferAttachmentParameterivEXT");
+
+        real_glCreateMemoryObjectsEXT     = (PFNGLCREATEMEMORYOBJECTSEXTPROC)resolve_gl_sym("glCreateMemoryObjectsEXT");
+        real_glDeleteMemoryObjectsEXT     = (PFNGLDELETEMEMORYOBJECTSEXTPROC)resolve_gl_sym("glDeleteMemoryObjectsEXT");
+        real_glMemoryObjectParameterivEXT = (PFNGLMEMORYOBJECTPARAMETERIVEXTPROC)resolve_gl_sym("glMemoryObjectParameterivEXT");
+        real_glImportMemoryFdEXT          = (PFNGLIMPORTMEMORYFDEXTPROC)resolve_gl_sym("glImportMemoryFdEXT");
+        real_glTextureStorageMem2DEXT     = (PFNGLTEXTURESTORAGEMEM2DEXTPROC)resolve_gl_sym("glTextureStorageMem2DEXT");
+        real_glTexStorageMem2DEXT         = (PFNGLTEXSTORAGEMEM2DEXTPROC)resolve_gl_sym("glTexStorageMem2DEXT");
+        real_glGenSemaphoresEXT           = (PFNGLGENSEMAPHORESEXTPROC)resolve_gl_sym("glGenSemaphoresEXT");
+        real_glDeleteSemaphoresEXT        = (PFNGLDELETESEMAPHORESEXTPROC)resolve_gl_sym("glDeleteSemaphoresEXT");
+        real_glImportSemaphoreFdEXT       = (PFNGLIMPORTSEMAPHOREFDEXTPROC)resolve_gl_sym("glImportSemaphoreFdEXT");
+        real_glSignalSemaphoreEXT         = (PFNGLSIGNALSEMAPHOREEXTPROC)resolve_gl_sym("glSignalSemaphoreEXT");
+        real_glWaitSemaphoreEXT           = (PFNGLWAITSEMAPHOREEXTPROC)resolve_gl_sym("glWaitSemaphoreEXT");
+        real_glGetUnsignedBytei_vEXT      = (PFNGLGETUNSIGNEDBYTEI_VEXTPROC)resolve_gl_sym("glGetUnsignedBytei_vEXT");
+        tls_in_dlsym--;
+        __atomic_store_n(&g_gl_ext_resolved, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_ext_proc_lock);
 }
 
 

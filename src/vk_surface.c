@@ -3,6 +3,34 @@
 SHIM_INTERNAL WindowSurface     g_surfaces[MAX_SURFACES];
 static GlxWindowMapEntry        g_glx_windows[MAX_GLX_WINDOWS];
 
+_Static_assert(MAX_SURFACES == 16, "g_surface_locks initializer length");
+static pthread_mutex_t g_surface_locks[MAX_SURFACES] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
+};
+
+SHIM_INTERNAL void surf_lock(WindowSurface *surf) {
+    if (!surf) return;
+    ptrdiff_t idx = surf - g_surfaces;
+    if (idx >= 0 && idx < MAX_SURFACES) {
+        pthread_mutex_lock(&g_surface_locks[idx]);
+    }
+}
+
+SHIM_INTERNAL void surf_unlock(WindowSurface *surf) {
+    if (!surf) return;
+    ptrdiff_t idx = surf - g_surfaces;
+    if (idx >= 0 && idx < MAX_SURFACES) {
+        pthread_mutex_unlock(&g_surface_locks[idx]);
+    }
+}
+
 SHIM_INTERNAL void record_glx_window_locked(Display *dpy, GLXWindow glx_win, Window x11_win) {
     int free_idx = -1;
     for (int i = 0; i < MAX_GLX_WINDOWS; i++) {
@@ -55,7 +83,8 @@ SHIM_INTERNAL Window resolve_x11_window_locked(Display *dpy, GLXDrawable drawabl
 
 SHIM_INTERNAL WindowSurface *find_surface_locked(Display *dpy, Window win) {
     for (int i = 0; i < MAX_SURFACES; i++) {
-        if (g_surfaces[i].in_use && g_surfaces[i].dpy == dpy && g_surfaces[i].win == win) {
+        if (g_surfaces[i].in_use && !g_surfaces[i].tearing_down &&
+            g_surfaces[i].dpy == dpy && g_surfaces[i].win == win) {
             return &g_surfaces[i];
         }
     }
@@ -64,16 +93,18 @@ SHIM_INTERNAL WindowSurface *find_surface_locked(Display *dpy, Window win) {
 
 SHIM_INTERNAL WindowSurface *alloc_surface_locked(Display *dpy, Window win) {
     int reclaim_idx = -1;
+    int pending_si = __atomic_load_n(&g_pending_swap_interval, __ATOMIC_RELAXED);
     for (int i = 0; i < MAX_SURFACES; i++) {
         if (!g_surfaces[i].in_use) {
             memset(&g_surfaces[i], 0, sizeof(g_surfaces[i]));
             g_surfaces[i].in_use = true;
             g_surfaces[i].dpy = dpy;
             g_surfaces[i].win = win;
-            g_surfaces[i].swap_interval = g_pending_swap_interval;
+            g_surfaces[i].swap_interval = pending_si;
             return &g_surfaces[i];
         }
-        if (reclaim_idx < 0 && g_surfaces[i].shim_disabled && g_surfaces[i].ref_count <= 0) {
+        if (reclaim_idx < 0 && g_surfaces[i].shim_disabled &&
+            g_surfaces[i].ref_count <= 0 && !g_surfaces[i].tearing_down) {
             reclaim_idx = i;
         }
     }
@@ -82,7 +113,7 @@ SHIM_INTERNAL WindowSurface *alloc_surface_locked(Display *dpy, Window win) {
         g_surfaces[reclaim_idx].in_use = true;
         g_surfaces[reclaim_idx].dpy = dpy;
         g_surfaces[reclaim_idx].win = win;
-        g_surfaces[reclaim_idx].swap_interval = g_pending_swap_interval;
+        g_surfaces[reclaim_idx].swap_interval = pending_si;
         return &g_surfaces[reclaim_idx];
     }
     return NULL;
@@ -858,7 +889,7 @@ SHIM_INTERNAL void teardown_surface_locked(WindowSurface *surf) {
 
 SHIM_INTERNAL void apply_swap_interval_locked(WindowSurface *surf, int interval) {
     int norm = (interval == 0) ? 0 : (interval < 0 ? 1 : interval);
-    g_pending_swap_interval = norm;
+    __atomic_store_n(&g_pending_swap_interval, norm, __ATOMIC_RELAXED);
     if (!surf || !surf->initialized || surf->shim_disabled) return;
 
     int old_interval = surf->swap_interval;
