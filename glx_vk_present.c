@@ -22,9 +22,11 @@
 #include <GL/glxext.h>
 #include <vulkan/vulkan.h>
 
-#define SLOT_COUNT   3
-#define MAX_SURFACES 16
-#define MAX_CONTEXTS 32
+#define SLOT_COUNT      3
+#define MAX_SURFACES    16
+#define MAX_CONTEXTS    32
+#define MAX_GLX_WINDOWS 64
+#define MAX_LOGGED_PASS 32
 
 /* -------------------------------------------------------------------------- */
 /* Real GLX / GL function pointers                                            */
@@ -40,6 +42,10 @@ typedef GLXFBConfig *(*PFN_glXChooseFBConfig)(Display *, int, const int *, int *
 typedef int (*PFN_glXGetFBConfigAttrib)(Display *, GLXFBConfig, int, int *);
 typedef GLXPbuffer (*PFN_glXCreatePbuffer)(Display *, GLXFBConfig, const int *);
 typedef void (*PFN_glXDestroyPbuffer)(Display *, GLXPbuffer);
+typedef GLXWindow (*PFN_glXCreateWindow)(Display *, GLXFBConfig, Window, const int *);
+typedef void (*PFN_glXDestroyWindow)(Display *, GLXWindow);
+typedef GLXDrawable (*PFN_glXGetCurrentDrawable)(void);
+typedef GLXDrawable (*PFN_glXGetCurrentReadDrawable)(void);
 typedef void (*PFN_glXSwapIntervalEXT)(Display *, GLXDrawable, int);
 typedef int (*PFN_glXSwapIntervalMESA)(unsigned int);
 typedef int (*PFN_glXSwapIntervalSGI)(int);
@@ -66,9 +72,13 @@ static PFN_glXGetProcAddress       real_glXGetProcAddressARB;
 static PFN_glXQueryContext         real_glXQueryContext;
 static PFN_glXChooseFBConfig       real_glXChooseFBConfig;
 static PFN_glXGetFBConfigAttrib    real_glXGetFBConfigAttrib;
-static PFN_glXCreatePbuffer        real_glXCreatePbuffer;
-static PFN_glXDestroyPbuffer       real_glXDestroyPbuffer;
-static PFN_glXSwapIntervalEXT      real_glXSwapIntervalEXT;
+static PFN_glXCreatePbuffer           real_glXCreatePbuffer;
+static PFN_glXDestroyPbuffer          real_glXDestroyPbuffer;
+static PFN_glXCreateWindow            real_glXCreateWindow;
+static PFN_glXDestroyWindow           real_glXDestroyWindow;
+static PFN_glXGetCurrentDrawable      real_glXGetCurrentDrawable;
+static PFN_glXGetCurrentReadDrawable  real_glXGetCurrentReadDrawable;
+static PFN_glXSwapIntervalEXT         real_glXSwapIntervalEXT;
 static PFN_glXSwapIntervalMESA     real_glXSwapIntervalMESA;
 static PFN_glXSwapIntervalSGI      real_glXSwapIntervalSGI;
 
@@ -375,9 +385,13 @@ static void resolve_core_syms(void) {
     if (!real_glXQueryContext)       real_glXQueryContext       = (PFN_glXQueryContext)resolve_glx_sym("glXQueryContext");
     if (!real_glXChooseFBConfig)     real_glXChooseFBConfig     = (PFN_glXChooseFBConfig)resolve_glx_sym("glXChooseFBConfig");
     if (!real_glXGetFBConfigAttrib)  real_glXGetFBConfigAttrib  = (PFN_glXGetFBConfigAttrib)resolve_glx_sym("glXGetFBConfigAttrib");
-    if (!real_glXCreatePbuffer)      real_glXCreatePbuffer      = (PFN_glXCreatePbuffer)resolve_glx_sym("glXCreatePbuffer");
-    if (!real_glXDestroyPbuffer)     real_glXDestroyPbuffer     = (PFN_glXDestroyPbuffer)resolve_glx_sym("glXDestroyPbuffer");
-    if (!real_glXSwapIntervalEXT)    real_glXSwapIntervalEXT    = (PFN_glXSwapIntervalEXT)resolve_glx_sym("glXSwapIntervalEXT");
+    if (!real_glXCreatePbuffer)        real_glXCreatePbuffer        = (PFN_glXCreatePbuffer)resolve_glx_sym("glXCreatePbuffer");
+    if (!real_glXDestroyPbuffer)       real_glXDestroyPbuffer       = (PFN_glXDestroyPbuffer)resolve_glx_sym("glXDestroyPbuffer");
+    if (!real_glXCreateWindow)         real_glXCreateWindow         = (PFN_glXCreateWindow)resolve_glx_sym("glXCreateWindow");
+    if (!real_glXDestroyWindow)        real_glXDestroyWindow        = (PFN_glXDestroyWindow)resolve_glx_sym("glXDestroyWindow");
+    if (!real_glXGetCurrentDrawable)   real_glXGetCurrentDrawable   = (PFN_glXGetCurrentDrawable)resolve_glx_sym("glXGetCurrentDrawable");
+    if (!real_glXGetCurrentReadDrawable) real_glXGetCurrentReadDrawable = (PFN_glXGetCurrentReadDrawable)resolve_glx_sym("glXGetCurrentReadDrawable");
+    if (!real_glXSwapIntervalEXT)      real_glXSwapIntervalEXT      = (PFN_glXSwapIntervalEXT)resolve_glx_sym("glXSwapIntervalEXT");
     if (!real_glXSwapIntervalMESA)   real_glXSwapIntervalMESA   = (PFN_glXSwapIntervalMESA)resolve_glx_sym("glXSwapIntervalMESA");
     if (!real_glXSwapIntervalSGI)    real_glXSwapIntervalSGI    = (PFN_glXSwapIntervalSGI)resolve_glx_sym("glXSwapIntervalSGI");
 
@@ -532,12 +546,93 @@ typedef struct ContextEntry {
     GLenum logical_read_buf;
 } ContextEntry;
 
-static WindowSurface g_surfaces[MAX_SURFACES];
-static ContextEntry  g_contexts[MAX_CONTEXTS];
+typedef struct {
+    bool in_use;
+    Display *dpy;
+    GLXWindow glx_win;
+    Window x11_win;
+} GlxWindowMapEntry;
+
+typedef struct {
+    GLXDrawable draw;
+    GLXDrawable read;
+} LoggedPassthroughEntry;
+
+static WindowSurface          g_surfaces[MAX_SURFACES];
+static ContextEntry           g_contexts[MAX_CONTEXTS];
+static GlxWindowMapEntry      g_glx_windows[MAX_GLX_WINDOWS];
+static LoggedPassthroughEntry g_logged_pass[MAX_LOGGED_PASS];
+static int                    g_logged_pass_count = 0;
 
 static _Thread_local ContextEntry  *tls_ctx = NULL;
 static _Thread_local WindowSurface *tls_draw_surf = NULL;
 static _Thread_local WindowSurface *tls_read_surf = NULL;
+static _Thread_local GLXDrawable    tls_draw_drawable = None;
+static _Thread_local GLXDrawable    tls_read_drawable = None;
+
+static void record_glx_window_locked(Display *dpy, GLXWindow glx_win, Window x11_win) {
+    int free_idx = -1;
+    for (int i = 0; i < MAX_GLX_WINDOWS; i++) {
+        if (g_glx_windows[i].in_use &&
+            g_glx_windows[i].dpy == dpy &&
+            g_glx_windows[i].glx_win == glx_win) {
+            g_glx_windows[i].x11_win = x11_win;
+            return;
+        }
+        if (!g_glx_windows[i].in_use && free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx >= 0) {
+        g_glx_windows[free_idx].in_use = true;
+        g_glx_windows[free_idx].dpy = dpy;
+        g_glx_windows[free_idx].glx_win = glx_win;
+        g_glx_windows[free_idx].x11_win = x11_win;
+    } else {
+        log_err("GLXWindow mapping table full (max %d)", MAX_GLX_WINDOWS);
+    }
+}
+
+static bool remove_glx_window_locked(Display *dpy, GLXWindow glx_win, Window *out_x11_win) {
+    for (int i = 0; i < MAX_GLX_WINDOWS; i++) {
+        if (g_glx_windows[i].in_use &&
+            g_glx_windows[i].dpy == dpy &&
+            g_glx_windows[i].glx_win == glx_win) {
+            if (out_x11_win) *out_x11_win = g_glx_windows[i].x11_win;
+            memset(&g_glx_windows[i], 0, sizeof(g_glx_windows[i]));
+            return true;
+        }
+    }
+    return false;
+}
+
+static Window resolve_x11_window_locked(Display *dpy, GLXDrawable drawable, bool *out_mapped) {
+    if (out_mapped) *out_mapped = false;
+    if (drawable == None) return None;
+    for (int i = 0; i < MAX_GLX_WINDOWS; i++) {
+        if (g_glx_windows[i].in_use &&
+            g_glx_windows[i].dpy == dpy &&
+            g_glx_windows[i].glx_win == (GLXWindow)drawable) {
+            if (out_mapped) *out_mapped = true;
+            return g_glx_windows[i].x11_win;
+        }
+    }
+    return (Window)drawable;
+}
+
+static bool should_log_passthrough_locked(GLXDrawable draw, GLXDrawable read) {
+    for (int i = 0; i < g_logged_pass_count; i++) {
+        if (g_logged_pass[i].draw == draw && g_logged_pass[i].read == read) {
+            return false;
+        }
+    }
+    if (g_logged_pass_count < MAX_LOGGED_PASS) {
+        g_logged_pass[g_logged_pass_count].draw = draw;
+        g_logged_pass[g_logged_pass_count].read = read;
+        g_logged_pass_count++;
+    }
+    return true;
+}
 
 static WindowSurface *find_surface_locked(Display *dpy, Window win) {
     for (int i = 0; i < MAX_SURFACES; i++) {
@@ -1586,17 +1681,29 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
             tls_ctx = NULL;
             tls_draw_surf = NULL;
             tls_read_surf = NULL;
+            tls_draw_drawable = None;
+            tls_read_drawable = None;
         }
         pthread_mutex_unlock(&g_lock);
         return res;
     }
 
-    /* Only intercept when draw == read and draw is a real X11 Window */
+    /* Resolve GLX 1.3 GLXWindow -> underlying X11 Window */
+    bool draw_mapped = false;
+    bool read_mapped = false;
+    Window x11_draw = resolve_x11_window_locked(dpy, draw, &draw_mapped);
+    Window x11_read = resolve_x11_window_locked(dpy, read, &read_mapped);
+    bool draw_eq_read = (draw == read) || (x11_draw == x11_read);
+
+    /* Only intercept when draw == read and resolved drawable is a real X11 Window */
     XWindowAttributes wa;
-    if (draw != read || !query_x11_window(dpy, draw, &wa)) {
-        if (draw != read) {
-            log_msg("glXMakeContextCurrent(draw=0x%lx != read=0x%lx): passing through",
-                    (unsigned long)draw, (unsigned long)read);
+    bool is_x11_win = draw_eq_read && query_x11_window(dpy, (GLXDrawable)x11_draw, &wa);
+    if (!is_x11_win) {
+        if (should_log_passthrough_locked(draw, read)) {
+            log_msg("make_current passthrough: draw=0x%lx (glxwin_mapped=%s -> x11=0x%lx) read=0x%lx (glxwin_mapped=%s -> x11=0x%lx) draw_eq_read=%s",
+                    (unsigned long)draw, draw_mapped ? "yes" : "no", (unsigned long)x11_draw,
+                    (unsigned long)read, read_mapped ? "yes" : "no", (unsigned long)x11_read,
+                    draw_eq_read ? "yes" : "no");
         }
         Bool res = use_context_current
             ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
@@ -1605,12 +1712,18 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
             tls_ctx = NULL;
             tls_draw_surf = NULL;
             tls_read_surf = NULL;
+            tls_draw_drawable = None;
+            tls_read_drawable = None;
         }
         pthread_mutex_unlock(&g_lock);
         return res;
     }
 
-    Window win = (Window)draw;
+    Window win = x11_draw;
+    if (draw_mapped) {
+        log_msg("make_current resolved GLXWindow 0x%lx -> X11 Window 0x%lx",
+                (unsigned long)draw, (unsigned long)win);
+    }
     int screen = wa.screen ? XScreenNumberOfScreen(wa.screen) : DefaultScreen(dpy);
     uint32_t win_w = wa.width > 0 ? (uint32_t)wa.width : 1;
     uint32_t win_h = wa.height > 0 ? (uint32_t)wa.height : 1;
@@ -1721,6 +1834,8 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
     tls_ctx = ce;
     tls_draw_surf = surf;
     tls_read_surf = surf;
+    tls_draw_drawable = draw;
+    tls_read_drawable = read;
 
     if (!ce->viewport_initialized) {
         if (real_glViewport) real_glViewport(0, 0, (GLsizei)surf->sc_width, (GLsizei)surf->sc_height);
@@ -1741,6 +1856,63 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
 /* -------------------------------------------------------------------------- */
 /* Exported GLX hooks                                                         */
 /* -------------------------------------------------------------------------- */
+
+GLXWindow glXCreateWindow(Display *dpy, GLXFBConfig config, Window win, const int *attrib_list) {
+    pthread_once(&g_init_once, init_shim_once);
+    if (!real_glXCreateWindow) resolve_core_syms();
+    if (!real_glXCreateWindow) return None;
+
+    GLXWindow glx_win = real_glXCreateWindow(dpy, config, win, attrib_list);
+    if (!g_disable && glx_win != None) {
+        pthread_mutex_lock(&g_lock);
+        record_glx_window_locked(dpy, glx_win, win);
+        pthread_mutex_unlock(&g_lock);
+        log_msg("glXCreateWindow: mapped GLXWindow 0x%lx -> X11 Window 0x%lx",
+                (unsigned long)glx_win, (unsigned long)win);
+    }
+    return glx_win;
+}
+
+void glXDestroyWindow(Display *dpy, GLXWindow win) {
+    pthread_once(&g_init_once, init_shim_once);
+    if (!real_glXDestroyWindow) resolve_core_syms();
+
+    if (!g_disable && win != None) {
+        pthread_mutex_lock(&g_lock);
+        Window x11_win = None;
+        if (remove_glx_window_locked(dpy, win, &x11_win)) {
+            log_msg("glXDestroyWindow: unmapped GLXWindow 0x%lx (X11 Window 0x%lx)",
+                    (unsigned long)win, (unsigned long)x11_win);
+            WindowSurface *surf = find_surface_locked(dpy, x11_win);
+            if (surf && surf->ref_count <= 0) {
+                teardown_surface_locked(surf);
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    if (real_glXDestroyWindow) {
+        real_glXDestroyWindow(dpy, win);
+    }
+}
+
+GLXDrawable glXGetCurrentDrawable(void) {
+    pthread_once(&g_init_once, init_shim_once);
+    if (!g_disable && tls_ctx != NULL && tls_draw_drawable != None) {
+        return tls_draw_drawable;
+    }
+    if (!real_glXGetCurrentDrawable) resolve_core_syms();
+    return real_glXGetCurrentDrawable ? real_glXGetCurrentDrawable() : None;
+}
+
+GLXDrawable glXGetCurrentReadDrawable(void) {
+    pthread_once(&g_init_once, init_shim_once);
+    if (!g_disable && tls_ctx != NULL && tls_read_drawable != None) {
+        return tls_read_drawable;
+    }
+    if (!real_glXGetCurrentReadDrawable) resolve_core_syms();
+    return real_glXGetCurrentReadDrawable ? real_glXGetCurrentReadDrawable() : None;
+}
 
 Bool glXMakeCurrent(Display *dpy, GLXDrawable drawable, GLXContext ctx) {
     return make_current_common(dpy, drawable, drawable, ctx, false);
@@ -1771,6 +1943,8 @@ void glXDestroyContext(Display *dpy, GLXContext ctx) {
                 tls_ctx = NULL;
                 tls_draw_surf = NULL;
                 tls_read_surf = NULL;
+                tls_draw_drawable = None;
+                tls_read_drawable = None;
             } else if (ce->has_gl_interop && ce->pbuf != None && real_glXMakeCurrent) {
                 if (real_glXMakeCurrent(dpy, ce->pbuf, ctx)) {
                     temp_bound = true;
@@ -1812,7 +1986,8 @@ void glXSwapIntervalEXT(Display *dpy, GLXDrawable drawable, int interval) {
         return;
     }
     pthread_mutex_lock(&g_lock);
-    WindowSurface *surf = find_surface_locked(dpy, (Window)drawable);
+    Window x11_win = resolve_x11_window_locked(dpy, drawable, NULL);
+    WindowSurface *surf = find_surface_locked(dpy, x11_win);
     if (!surf) surf = tls_draw_surf;
     apply_swap_interval_locked(surf, interval);
     pthread_mutex_unlock(&g_lock);
@@ -1850,12 +2025,21 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable) {
 
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_draw_surf;
-    if (!ce || !surf || !surf->initialized || surf->dpy != dpy || surf->win != (Window)drawable) {
+    if (!ce || !surf || !surf->initialized || surf->dpy != dpy) {
         real_glXSwapBuffers(dpy, drawable);
         return;
     }
 
     pthread_mutex_lock(&g_lock);
+
+    Window x11_draw = (drawable == tls_draw_drawable)
+        ? surf->win
+        : resolve_x11_window_locked(dpy, drawable, NULL);
+    if (x11_draw != surf->win) {
+        pthread_mutex_unlock(&g_lock);
+        real_glXSwapBuffers(dpy, drawable);
+        return;
+    }
 
     if (ce->surface_gen != surf->interop_gen) {
         if (!sync_context_interop(ce, surf)) {
@@ -2268,7 +2452,11 @@ void APIENTRY glGetFramebufferAttachmentParameterivEXT(GLenum target, GLenum att
 
 static __GLXextFuncPtr lookup_hook(const char *name) {
     if (!name) return NULL;
-    if (strcmp(name, "glXMakeCurrent") == 0)         return (__GLXextFuncPtr)glXMakeCurrent;
+    if (strcmp(name, "glXCreateWindow") == 0)            return (__GLXextFuncPtr)glXCreateWindow;
+    if (strcmp(name, "glXDestroyWindow") == 0)           return (__GLXextFuncPtr)glXDestroyWindow;
+    if (strcmp(name, "glXGetCurrentDrawable") == 0)      return (__GLXextFuncPtr)glXGetCurrentDrawable;
+    if (strcmp(name, "glXGetCurrentReadDrawable") == 0)  return (__GLXextFuncPtr)glXGetCurrentReadDrawable;
+    if (strcmp(name, "glXMakeCurrent") == 0)             return (__GLXextFuncPtr)glXMakeCurrent;
     if (strcmp(name, "glXMakeContextCurrent") == 0)  return (__GLXextFuncPtr)glXMakeContextCurrent;
     if (strcmp(name, "glXSwapBuffers") == 0)         return (__GLXextFuncPtr)glXSwapBuffers;
     if (strcmp(name, "glXDestroyContext") == 0)      return (__GLXextFuncPtr)glXDestroyContext;
@@ -2333,6 +2521,24 @@ static bool caller_is_gl_driver(void *ret_addr) {
             strstr(dli.dli_fname, "libnvidia-") != NULL);
 }
 
+static uint32_t g_dlsym_logged_mask = 0;
+
+static void maybe_log_dlsym_intercept(const char *symbol, void *handle) {
+    if (!g_debug) return;
+    uint32_t bit = 0;
+    if (strcmp(symbol, "glXMakeCurrent") == 0)             bit = (1u << 0);
+    else if (strcmp(symbol, "glXMakeContextCurrent") == 0) bit = (1u << 1);
+    else if (strcmp(symbol, "glXCreateWindow") == 0)       bit = (1u << 2);
+    else if (strcmp(symbol, "glXSwapBuffers") == 0)        bit = (1u << 3);
+    else if (strcmp(symbol, "glXGetProcAddressARB") == 0)  bit = (1u << 4);
+    else return;
+
+    uint32_t prev = __atomic_fetch_or(&g_dlsym_logged_mask, bit, __ATOMIC_RELAXED);
+    if ((prev & bit) == 0) {
+        log_msg("dlsym intercepted '%s' (handle=%p)", symbol, handle);
+    }
+}
+
 void *dlsym(void *handle, const char *symbol) {
     PFN_dlsym r_dlsym = get_real_dlsym();
     if (!r_dlsym) return NULL;
@@ -2351,6 +2557,7 @@ void *dlsym(void *handle, const char *symbol) {
                 strncmp(symbol, "glX", 3) == 0) {
                 __atomic_store_n(&g_dlopen_gl_handle, handle, __ATOMIC_RELEASE);
             }
+            maybe_log_dlsym_intercept(symbol, handle);
             tls_in_dlsym--;
             return hook;
         }
