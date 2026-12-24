@@ -701,7 +701,7 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         ce->viewport_initialized = true;
     }
 
-    if ((g_check_gl_errors || g_debug) && real_glGetError) {
+    if (g_check_gl_errors && real_glGetError) {
         GLenum ge = real_glGetError();
         if (ge != GL_NO_ERROR) {
             log_err("post-MakeCurrent GL error 0x%x", ge);

@@ -4,6 +4,17 @@ All notable changes to `glx-vk-present` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-25
+
+### Fixed & Hardened
+- **Preserve application OpenGL error queue (`A-01`):** Removed unconditional `real_glGetError()` draining and polling from production paths (`init_vulkan_surface()`, `sync_context_interop()`, and `make_current_common()`), replacing them with non-destructive GL extension token (`GL_EXT_memory_object`, `GL_EXT_memory_object_fd`, `GL_EXT_semaphore`, `GL_EXT_semaphore_fd`), entrypoint, non-zero object handle, and FBO completeness checks; gated all remaining diagnostic `real_glGetError()` checks strictly behind `GLX_VK_CHECK_GL_ERRORS=1`.
+- **Validate `VkSurfaceCapabilitiesKHR` during swapchain creation (`A-02`):** Verify `VK_IMAGE_USAGE_TRANSFER_DST_BIT` support, dynamically select `compositeAlpha` from `supportedCompositeAlpha` (`OPAQUE` -> `INHERIT` -> `PRE_MULTIPLIED` -> `POST_MULTIPLIED`), log capability masks under `GLX_VK_DEBUG=1`, and fall back cleanly to native GLX when unsupported.
+- **Harden Vulkan two-step enumerate/query & allocation paths (`A-03`):** Added step-1/step-2 `VkResult` checks, bounded 3-attempt `VK_INCOMPLETE` retry loops, zero-count rejection, `NULL` allocation checks, and leak-free cleanup across `vkGetSwapchainImagesKHR`, `vkEnumeratePhysicalDevices`, `vkGetPhysicalDeviceQueueFamilyProperties`, `vkEnumerateDeviceExtensionProperties`, `vkGetPhysicalDeviceSurfaceFormatsKHR`, and `vkGetPhysicalDeviceSurfacePresentModesKHR`.
+- **Synchronize `VkApplicationInfo` version (`A-06`):** Updated `applicationVersion` and `engineVersion` to `VK_MAKE_VERSION(0, 1, 1)` to match the `v0.1.1` release.
+
+### Added
+- **GL error-preservation regression test (`test_glx --test-gl-error-preserve`):** Verifies pre-existing application `GL_INVALID_ENUM` errors survive initial pbuffer-to-window `glXMakeCurrent`, `glXSwapBuffers`, `glXSwapIntervalEXT` mode switches, and two-context handoffs without triggering false fallback, followed by clean normal frames.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

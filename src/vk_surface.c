@@ -184,6 +184,40 @@ SHIM_INTERNAL bool create_swapchain(WindowSurface *surf, uint32_t req_w, uint32_
         return false;
     }
 
+    log_msg("surface capabilities (win=0x%lx): supportedUsageFlags=0x%x supportedCompositeAlpha=0x%x",
+            (unsigned long)surf->win,
+            (unsigned int)caps.supportedUsageFlags,
+            (unsigned int)caps.supportedCompositeAlpha);
+
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
+        log_err("surface lacks VK_IMAGE_USAGE_TRANSFER_DST_BIT (supportedUsageFlags=0x%x)",
+                (unsigned int)caps.supportedUsageFlags);
+        surf->vk_errors++;
+        return false;
+    }
+
+    static const VkCompositeAlphaFlagBitsKHR alpha_prefs[] = {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+    };
+    VkCompositeAlphaFlagBitsKHR composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    bool has_composite_alpha = false;
+    for (size_t i = 0; i < sizeof(alpha_prefs) / sizeof(alpha_prefs[0]); i++) {
+        if ((caps.supportedCompositeAlpha & alpha_prefs[i]) != 0) {
+            composite_alpha = alpha_prefs[i];
+            has_composite_alpha = true;
+            break;
+        }
+    }
+    if (!has_composite_alpha) {
+        log_err("surface has no supported compositeAlpha mode (supportedCompositeAlpha=0x%x)",
+                (unsigned int)caps.supportedCompositeAlpha);
+        surf->vk_errors++;
+        return false;
+    }
+
     VkExtent2D ext;
     if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
         ext = caps.currentExtent;
@@ -212,10 +246,10 @@ SHIM_INTERNAL bool create_swapchain(WindowSurface *surf, uint32_t req_w, uint32_
         .imageColorSpace = surf->surface_format.colorSpace,
         .imageExtent = ext,
         .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .compositeAlpha = composite_alpha,
         .presentMode = surf->present_mode,
         .clipped = VK_TRUE,
         .oldSwapchain = old_sc
@@ -266,9 +300,50 @@ SHIM_INTERNAL bool create_swapchain(WindowSurface *surf, uint32_t req_w, uint32_
     surf->sc_width = ext.width;
     surf->sc_height = ext.height;
 
-    vkGetSwapchainImagesKHR(surf->device, surf->swapchain, &surf->sc_image_count, NULL);
-    surf->sc_images = calloc(surf->sc_image_count, sizeof(VkImage));
-    vkGetSwapchainImagesKHR(surf->device, surf->swapchain, &surf->sc_image_count, surf->sc_images);
+    uint32_t sc_img_count = 0;
+    VkImage *sc_imgs = NULL;
+    vr = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        sc_img_count = 0;
+        vr = vkGetSwapchainImagesKHR(surf->device, surf->swapchain, &sc_img_count, NULL);
+        if (vr != VK_SUCCESS) {
+            log_err("vkGetSwapchainImagesKHR(count) failed (%d)", vr);
+            break;
+        }
+        if (sc_img_count == 0) {
+            log_err("vkGetSwapchainImagesKHR returned 0 images");
+            vr = VK_ERROR_UNKNOWN;
+            break;
+        }
+        sc_imgs = calloc(sc_img_count, sizeof(*sc_imgs));
+        if (!sc_imgs) {
+            log_err("OOM allocating %u swapchain image handles", sc_img_count);
+            vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+        }
+        vr = vkGetSwapchainImagesKHR(surf->device, surf->swapchain, &sc_img_count, sc_imgs);
+        if (vr == VK_SUCCESS) {
+            break;
+        }
+        free(sc_imgs);
+        sc_imgs = NULL;
+        if (vr != VK_INCOMPLETE) {
+            log_err("vkGetSwapchainImagesKHR failed (%d)", vr);
+            break;
+        }
+    }
+    if (vr != VK_SUCCESS || !sc_imgs || sc_img_count == 0) {
+        log_err("failed to retrieve swapchain images (%d, count=%u)", vr, sc_img_count);
+        free(sc_imgs);
+        vkDestroySwapchainKHR(surf->device, surf->swapchain, NULL);
+        surf->swapchain = VK_NULL_HANDLE;
+        surf->sc_images = NULL;
+        surf->sc_image_count = 0;
+        surf->vk_errors++;
+        return false;
+    }
+    surf->sc_images = sc_imgs;
+    surf->sc_image_count = sc_img_count;
 
     log_msg("swapchain created (win=0x%lx): %ux%u images=%u format=%d present_mode=%s (swap_interval=%d)",
             (unsigned long)surf->win, surf->sc_width, surf->sc_height,
@@ -437,22 +512,57 @@ fail:
 /* Vulkan surface initialization & teardown                                   */
 /* -------------------------------------------------------------------------- */
 
+static bool ext_token_in_list(const char *exts, const char *name) {
+    if (!exts || !name || name[0] == '\0') return false;
+    size_t len = strlen(name);
+    const char *p = exts;
+    while ((p = strstr(p, name)) != NULL) {
+        bool start_ok = (p == exts || p[-1] == ' ');
+        bool end_ok = (p[len] == '\0' || p[len] == ' ');
+        if (start_ok && end_ok) return true;
+        p += len;
+    }
+    return false;
+}
+
+static bool has_gl_extension(const char *name) {
+    if (!name || !real_glGetString) return false;
+    const char *ver = (const char *)real_glGetString(GL_VERSION);
+    int major = ver ? atoi(ver) : 0;
+    if (major >= 3 && real_glGetIntegerv) {
+        tls_in_dlsym++;
+        PFNGLGETSTRINGIPROC p_glGetStringi = (PFNGLGETSTRINGIPROC)resolve_gl_sym("glGetStringi");
+        tls_in_dlsym--;
+        if (p_glGetStringi) {
+            GLint num_exts = 0;
+            real_glGetIntegerv(GL_NUM_EXTENSIONS, &num_exts);
+            for (GLint i = 0; i < num_exts; i++) {
+                const char *ext = (const char *)p_glGetStringi(GL_EXTENSIONS, (GLuint)i);
+                if (ext && strcmp(ext, name) == 0) return true;
+            }
+            return false;
+        }
+    }
+    const char *exts = (const char *)real_glGetString(GL_EXTENSIONS);
+    return ext_token_in_list(exts, name);
+}
+
 SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t h) {
     resolve_gl_ext_procs();
 
-    if (real_glGetError) {
-        while (real_glGetError() != GL_NO_ERROR) {}
-    }
-
     uint8_t gl_uuid[16] = {0};
     bool has_gl_uuid = false;
-    if (real_glGetUnsignedBytei_vEXT && real_glGetIntegerv) {
+    if (real_glGetUnsignedBytei_vEXT && real_glGetIntegerv &&
+        has_gl_extension("GL_EXT_memory_object")) {
         GLint num_uuids = 0;
         real_glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &num_uuids);
-        if (real_glGetError() == GL_NO_ERROR && num_uuids > 0) {
+        if (num_uuids > 0) {
             real_glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, gl_uuid);
-            if (real_glGetError() == GL_NO_ERROR) {
-                has_gl_uuid = true;
+            for (size_t i = 0; i < sizeof(gl_uuid); i++) {
+                if (gl_uuid[i] != 0) {
+                    has_gl_uuid = true;
+                    break;
+                }
             }
         }
     }
@@ -464,9 +574,9 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
     VkApplicationInfo app_info = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "glx-vk-present",
-        .applicationVersion = VK_MAKE_VERSION(0, 2, 0),
+        .applicationVersion = VK_MAKE_VERSION(0, 1, 1),
         .pEngineName = "glx-vk-present",
-        .engineVersion = VK_MAKE_VERSION(0, 2, 0),
+        .engineVersion = VK_MAKE_VERSION(0, 1, 1),
         .apiVersion = VK_API_VERSION_1_2
     };
     VkInstanceCreateInfo inst_ci = {
@@ -493,13 +603,40 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
     }
 
     uint32_t pd_count = 0;
-    vkEnumeratePhysicalDevices(surf->instance, &pd_count, NULL);
-    if (pd_count == 0) {
-        log_err("no Vulkan physical devices found");
+    VkPhysicalDevice *pds = NULL;
+    vr = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        pd_count = 0;
+        vr = vkEnumeratePhysicalDevices(surf->instance, &pd_count, NULL);
+        if (vr != VK_SUCCESS) {
+            log_err("vkEnumeratePhysicalDevices(count) failed (%d)", vr);
+            return false;
+        }
+        if (pd_count == 0) {
+            log_err("no Vulkan physical devices found");
+            return false;
+        }
+        pds = calloc(pd_count, sizeof(*pds));
+        if (!pds) {
+            log_err("OOM allocating %u VkPhysicalDevice entries", pd_count);
+            return false;
+        }
+        vr = vkEnumeratePhysicalDevices(surf->instance, &pd_count, pds);
+        if (vr == VK_SUCCESS) {
+            break;
+        }
+        free(pds);
+        pds = NULL;
+        if (vr != VK_INCOMPLETE) {
+            log_err("vkEnumeratePhysicalDevices failed (%d)", vr);
+            return false;
+        }
+    }
+    if (vr != VK_SUCCESS || !pds || pd_count == 0) {
+        log_err("vkEnumeratePhysicalDevices incomplete or empty (%d, count=%u)", vr, pd_count);
+        free(pds);
         return false;
     }
-    VkPhysicalDevice *pds = calloc(pd_count, sizeof(VkPhysicalDevice));
-    vkEnumeratePhysicalDevices(surf->instance, &pd_count, pds);
 
     VkPhysicalDevice chosen = VK_NULL_HANDLE;
     char chosen_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {0};
@@ -540,14 +677,27 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
 
     uint32_t qf_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(surf->phys_dev, &qf_count, NULL);
-    VkQueueFamilyProperties *qfs = calloc(qf_count, sizeof(VkQueueFamilyProperties));
+    if (qf_count == 0) {
+        log_err("no Vulkan queue families found");
+        return false;
+    }
+    VkQueueFamilyProperties *qfs = calloc(qf_count, sizeof(*qfs));
+    if (!qfs) {
+        log_err("OOM allocating %u VkQueueFamilyProperties entries", qf_count);
+        return false;
+    }
     vkGetPhysicalDeviceQueueFamilyProperties(surf->phys_dev, &qf_count, qfs);
+    if (qf_count == 0) {
+        log_err("no Vulkan queue families returned");
+        free(qfs);
+        return false;
+    }
 
     uint32_t chosen_qf = UINT32_MAX;
     for (uint32_t i = 0; i < qf_count; i++) {
         VkBool32 present_ok = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(surf->phys_dev, i, surf->surface, &present_ok);
-        if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present_ok) {
+        VkResult sup_vr = vkGetPhysicalDeviceSurfaceSupportKHR(surf->phys_dev, i, surf->surface, &present_ok);
+        if (sup_vr == VK_SUCCESS && (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present_ok) {
             chosen_qf = i;
             break;
         }
@@ -562,9 +712,40 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
     /* Check optional VK_EXT_present_mode_fifo_latest_ready (or KHR) */
     const char *flr_ext_name = NULL;
     uint32_t dev_ext_count = 0;
-    vkEnumerateDeviceExtensionProperties(surf->phys_dev, NULL, &dev_ext_count, NULL);
-    VkExtensionProperties *dev_ext_props = calloc(dev_ext_count, sizeof(VkExtensionProperties));
-    vkEnumerateDeviceExtensionProperties(surf->phys_dev, NULL, &dev_ext_count, dev_ext_props);
+    VkExtensionProperties *dev_ext_props = NULL;
+    vr = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        dev_ext_count = 0;
+        vr = vkEnumerateDeviceExtensionProperties(surf->phys_dev, NULL, &dev_ext_count, NULL);
+        if (vr != VK_SUCCESS) {
+            log_err("vkEnumerateDeviceExtensionProperties(count) failed (%d)", vr);
+            return false;
+        }
+        if (dev_ext_count == 0) {
+            log_err("no Vulkan device extensions available");
+            return false;
+        }
+        dev_ext_props = calloc(dev_ext_count, sizeof(*dev_ext_props));
+        if (!dev_ext_props) {
+            log_err("OOM allocating %u VkExtensionProperties entries", dev_ext_count);
+            return false;
+        }
+        vr = vkEnumerateDeviceExtensionProperties(surf->phys_dev, NULL, &dev_ext_count, dev_ext_props);
+        if (vr == VK_SUCCESS) {
+            break;
+        }
+        free(dev_ext_props);
+        dev_ext_props = NULL;
+        if (vr != VK_INCOMPLETE) {
+            log_err("vkEnumerateDeviceExtensionProperties failed (%d)", vr);
+            return false;
+        }
+    }
+    if (vr != VK_SUCCESS || !dev_ext_props || dev_ext_count == 0) {
+        log_err("vkEnumerateDeviceExtensionProperties incomplete or empty (%d, count=%u)", vr, dev_ext_count);
+        free(dev_ext_props);
+        return false;
+    }
     for (uint32_t i = 0; i < dev_ext_count; i++) {
 #ifdef VK_EXT_present_mode_fifo_latest_ready
         if (strcmp(dev_ext_props[i].extensionName, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) == 0) {
@@ -663,13 +844,40 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
 
     /* Choose surface format: prefer UNORM to avoid accidental sRGB double-gamma */
     uint32_t fmt_count = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(surf->phys_dev, surf->surface, &fmt_count, NULL);
-    if (fmt_count == 0) {
-        log_err("no surface formats available");
+    VkSurfaceFormatKHR *fmts = NULL;
+    vr = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        fmt_count = 0;
+        vr = vkGetPhysicalDeviceSurfaceFormatsKHR(surf->phys_dev, surf->surface, &fmt_count, NULL);
+        if (vr != VK_SUCCESS) {
+            log_err("vkGetPhysicalDeviceSurfaceFormatsKHR(count) failed (%d)", vr);
+            return false;
+        }
+        if (fmt_count == 0) {
+            log_err("no surface formats available");
+            return false;
+        }
+        fmts = calloc(fmt_count, sizeof(*fmts));
+        if (!fmts) {
+            log_err("OOM allocating %u VkSurfaceFormatKHR entries", fmt_count);
+            return false;
+        }
+        vr = vkGetPhysicalDeviceSurfaceFormatsKHR(surf->phys_dev, surf->surface, &fmt_count, fmts);
+        if (vr == VK_SUCCESS) {
+            break;
+        }
+        free(fmts);
+        fmts = NULL;
+        if (vr != VK_INCOMPLETE) {
+            log_err("vkGetPhysicalDeviceSurfaceFormatsKHR failed (%d)", vr);
+            return false;
+        }
+    }
+    if (vr != VK_SUCCESS || !fmts || fmt_count == 0) {
+        log_err("vkGetPhysicalDeviceSurfaceFormatsKHR incomplete or empty (%d, count=%u)", vr, fmt_count);
+        free(fmts);
         return false;
     }
-    VkSurfaceFormatKHR *fmts = calloc(fmt_count, sizeof(VkSurfaceFormatKHR));
-    vkGetPhysicalDeviceSurfaceFormatsKHR(surf->phys_dev, surf->surface, &fmt_count, fmts);
     surf->surface_format = fmts[0];
     for (uint32_t i = 0; i < fmt_count; i++) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM || fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
@@ -681,9 +889,40 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
 
     /* Query supported present modes */
     uint32_t pm_count = 0;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(surf->phys_dev, surf->surface, &pm_count, NULL);
-    VkPresentModeKHR *pms = calloc(pm_count, sizeof(VkPresentModeKHR));
-    vkGetPhysicalDeviceSurfacePresentModesKHR(surf->phys_dev, surf->surface, &pm_count, pms);
+    VkPresentModeKHR *pms = NULL;
+    vr = VK_INCOMPLETE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        pm_count = 0;
+        vr = vkGetPhysicalDeviceSurfacePresentModesKHR(surf->phys_dev, surf->surface, &pm_count, NULL);
+        if (vr != VK_SUCCESS) {
+            log_err("vkGetPhysicalDeviceSurfacePresentModesKHR(count) failed (%d)", vr);
+            return false;
+        }
+        if (pm_count == 0) {
+            log_err("no surface present modes available");
+            return false;
+        }
+        pms = calloc(pm_count, sizeof(*pms));
+        if (!pms) {
+            log_err("OOM allocating %u VkPresentModeKHR entries", pm_count);
+            return false;
+        }
+        vr = vkGetPhysicalDeviceSurfacePresentModesKHR(surf->phys_dev, surf->surface, &pm_count, pms);
+        if (vr == VK_SUCCESS) {
+            break;
+        }
+        free(pms);
+        pms = NULL;
+        if (vr != VK_INCOMPLETE) {
+            log_err("vkGetPhysicalDeviceSurfacePresentModesKHR failed (%d)", vr);
+            return false;
+        }
+    }
+    if (vr != VK_SUCCESS || !pms || pm_count == 0) {
+        log_err("vkGetPhysicalDeviceSurfacePresentModesKHR incomplete or empty (%d, count=%u)", vr, pm_count);
+        free(pms);
+        return false;
+    }
     surf->has_mailbox = false;
     surf->has_immediate = false;
     surf->has_fifo_latest_ready = false;

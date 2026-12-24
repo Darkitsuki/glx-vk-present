@@ -447,6 +447,7 @@ int main(int argc, char **argv) {
     bool test_fault = false;
     bool test_fault_handoff = false;
     bool test_multi_window = false;
+    bool test_gl_error_preserve = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
@@ -471,6 +472,8 @@ int main(int argc, char **argv) {
             test_fault_handoff = true;
         } else if (strcmp(argv[i], "--test-multi-window") == 0) {
             test_multi_window = true;
+        } else if (strcmp(argv[i], "--test-gl-error-preserve") == 0) {
+            test_gl_error_preserve = true;
         }
     }
 
@@ -595,7 +598,10 @@ int main(int argc, char **argv) {
 
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
-    XStoreName(dpy, win, test_dlsym ? "test_glx (dlsym)" : (test_stage2 ? "test_glx (Stage 2)" : "test_glx (GLX -> Vulkan Present)"));
+    XStoreName(dpy, win,
+               test_gl_error_preserve ? "test_glx (GL error preserve)" :
+               (test_dlsym ? "test_glx (dlsym)" :
+               (test_stage2 ? "test_glx (Stage 2)" : "test_glx (GLX -> Vulkan Present)")));
     XMapWindow(dpy, win);
     XSync(dpy, False);
 
@@ -606,6 +612,188 @@ int main(int argc, char **argv) {
         XFreeColormap(dpy, cmap);
         XCloseDisplay(dpy);
         return 1;
+    }
+
+    if (test_gl_error_preserve) {
+        unsigned long gep_errors = 0;
+        unsigned long gep_frames = 0;
+        GLXContext ctx2 = NULL;
+
+        static const int pbuf_attribs[] = {
+            GLX_PBUFFER_WIDTH, 1,
+            GLX_PBUFFER_HEIGHT, 1,
+            GLX_PRESERVED_CONTENTS, False,
+            None
+        };
+        GLXPbuffer pbuf = glXCreatePbuffer(dpy, fbc, pbuf_attribs);
+        if (pbuf == None) {
+            fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXCreatePbuffer failed\n");
+            glXDestroyContext(dpy, ctx);
+            XDestroyWindow(dpy, win);
+            XFreeColormap(dpy, cmap);
+            XCloseDisplay(dpy);
+            return 1;
+        }
+
+        /* Check 1: Pre-MakeCurrent / Init + Interop Sync error preservation */
+        if (!glXMakeCurrent(dpy, pbuf, ctx)) {
+            fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXMakeCurrent(pbuf) failed\n");
+            gep_errors++;
+        } else {
+            while (glGetError() != GL_NO_ERROR) {}
+            glEnable((GLenum)0xDEADBEEF); /* queues GL_INVALID_ENUM */
+
+            if (!glXMakeCurrent(dpy, win, ctx)) {
+                fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXMakeCurrent(win) failed\n");
+                gep_errors++;
+            } else {
+                GLenum ge1 = glGetError();
+                GLenum ge2 = glGetError();
+                if (ge1 != GL_INVALID_ENUM || ge2 != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check1 pre-init GL error not preserved (got 0x%x, next 0x%x)\n",
+                            ge1, ge2);
+                    gep_errors++;
+                }
+
+                GLXDrawable cur_d = glXGetCurrentDrawable();
+                GLint dfb = -1, rfb = -1;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                if (cur_d != win || dfb != 0 || rfb != 0) {
+                    fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check1 state mismatch draw=0x%lx dfb=%d rfb=%d\n",
+                            (unsigned long)cur_d, dfb, rfb);
+                    gep_errors++;
+                }
+
+                /* Check 2: Pre-Swap error preservation */
+                draw_triangle(0.0f, width, height);
+                glXSwapBuffers(dpy, win);
+                gep_frames++;
+                GLenum ge_norm = glGetError();
+                if (ge_norm != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check2 baseline frame GL error 0x%x\n", ge_norm);
+                    gep_errors++;
+                }
+
+                draw_triangle(15.0f, width, height);
+                glEnable((GLenum)0xDEADBEEF);
+                glXSwapBuffers(dpy, win);
+                gep_frames++;
+                ge1 = glGetError();
+                ge2 = glGetError();
+                if (ge1 != GL_INVALID_ENUM || ge2 != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check2 pre-swap GL error not preserved (got 0x%x, next 0x%x)\n",
+                            ge1, ge2);
+                    gep_errors++;
+                }
+
+                /* Check 3: Pre-Swap-Interval switch error preservation */
+                PFNGLXSWAPINTERVALEXTPROC p_si_ext =
+                    (PFNGLXSWAPINTERVALEXTPROC)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalEXT");
+                if (p_si_ext) {
+                    glEnable((GLenum)0xDEADBEEF);
+                    p_si_ext(dpy, win, 0);
+                    ge1 = glGetError();
+                    ge2 = glGetError();
+                    if (ge1 != GL_INVALID_ENUM || ge2 != GL_NO_ERROR) {
+                        fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check3a pre-swap-interval(0) GL error not preserved (got 0x%x, next 0x%x)\n",
+                                ge1, ge2);
+                        gep_errors++;
+                    }
+
+                    glEnable((GLenum)0xDEADBEEF);
+                    p_si_ext(dpy, win, 1);
+                    ge1 = glGetError();
+                    ge2 = glGetError();
+                    if (ge1 != GL_INVALID_ENUM || ge2 != GL_NO_ERROR) {
+                        fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check3b pre-swap-interval(1) GL error not preserved (got 0x%x, next 0x%x)\n",
+                                ge1, ge2);
+                        gep_errors++;
+                    }
+                }
+
+                /* Check 4: Pre-Context-Handoff interop resync error preservation */
+                ctx2 = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+                if (!ctx2) {
+                    fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXCreateNewContext(ctx2) failed\n");
+                    gep_errors++;
+                } else {
+                    glEnable((GLenum)0xDEADBEEF); /* queue on ctx before switching away */
+
+                    if (!glXMakeCurrent(dpy, pbuf, ctx2)) {
+                        fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXMakeCurrent(pbuf, ctx2) failed\n");
+                        gep_errors++;
+                    } else {
+                        while (glGetError() != GL_NO_ERROR) {}
+                        glEnable((GLenum)0xDEADBEEF); /* queue on ctx2 before handoff to win */
+
+                        if (!glXMakeCurrent(dpy, win, ctx2)) {
+                            fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXMakeCurrent(win, ctx2) failed\n");
+                            gep_errors++;
+                        } else {
+                            ge1 = glGetError();
+                            ge2 = glGetError();
+                            if (ge1 != GL_INVALID_ENUM || ge2 != GL_NO_ERROR) {
+                                fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check4a handoff ctx2 GL error not preserved (got 0x%x, next 0x%x)\n",
+                                        ge1, ge2);
+                                gep_errors++;
+                            }
+                            for (int f = 0; f < 2; f++) {
+                                draw_triangle((float)(f * 30.0), width, height);
+                                glXSwapBuffers(dpy, win);
+                                gep_frames++;
+                                GLenum ge = glGetError();
+                                if (ge != GL_NO_ERROR) {
+                                    fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check4 ctx2 frame %d GL error 0x%x\n", f, ge);
+                                    gep_errors++;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!glXMakeCurrent(dpy, win, ctx)) {
+                        fprintf(stderr, "test_glx[gl-error-preserve]: ERROR glXMakeCurrent(win, ctx rebind) failed\n");
+                        gep_errors++;
+                    } else {
+                        ge1 = glGetError();
+                        ge2 = glGetError();
+                        if (ge1 != GL_INVALID_ENUM || ge2 != GL_NO_ERROR) {
+                            fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check4b handoff ctx rebind GL error not preserved (got 0x%x, next 0x%x)\n",
+                                    ge1, ge2);
+                            gep_errors++;
+                        }
+                    }
+                }
+
+                /* Check 5: 20 subsequent normal frames with GL_NO_ERROR */
+                for (int f = 0; f < 20; f++) {
+                    draw_triangle((float)(f * 18.0), width, height);
+                    GLenum ge_pre = glGetError();
+                    if (ge_pre != GL_NO_ERROR) {
+                        fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check5 frame %d pre-swap GL error 0x%x\n", f, ge_pre);
+                        gep_errors++;
+                    }
+                    glXSwapBuffers(dpy, win);
+                    gep_frames++;
+                    GLenum ge_post = glGetError();
+                    if (ge_post != GL_NO_ERROR) {
+                        fprintf(stderr, "test_glx[gl-error-preserve]: ERROR check5 frame %d post-swap GL error 0x%x\n", f, ge_post);
+                        gep_errors++;
+                    }
+                }
+            }
+        }
+
+        printf("test_glx[gl-error-preserve]: frames=%lu errors=%lu\n", gep_frames, gep_errors);
+
+        glXMakeCurrent(dpy, None, NULL);
+        if (ctx2) glXDestroyContext(dpy, ctx2);
+        glXDestroyContext(dpy, ctx);
+        glXDestroyPbuffer(dpy, pbuf);
+        XDestroyWindow(dpy, win);
+        XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+        return (gep_errors == 0 && gep_frames > 0) ? 0 : 1;
     }
 
     if (test_fault || test_fault_handoff) {

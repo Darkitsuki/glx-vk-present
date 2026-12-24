@@ -15,6 +15,7 @@ static PFNGLDRAWBUFFERSPROC                            real_glDrawBuffers;
 static PFNGLDRAWBUFFERSARBPROC                         real_glDrawBuffersARB;
 static PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC    real_glGetFramebufferAttachmentParameteriv;
 static PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVEXTPROC real_glGetFramebufferAttachmentParameterivEXT;
+static PFNGLGETSTRINGIPROC                             real_glGetStringi;
 
 static PFNGLCREATEMEMORYOBJECTSEXTPROC      real_glCreateMemoryObjectsEXT;
 static PFNGLDELETEMEMORYOBJECTSEXTPROC      real_glDeleteMemoryObjectsEXT;
@@ -52,6 +53,7 @@ SHIM_INTERNAL void resolve_gl_ext_procs(void) {
         real_glDrawBuffersARB                         = (PFNGLDRAWBUFFERSARBPROC)resolve_gl_sym("glDrawBuffersARB");
         real_glGetFramebufferAttachmentParameteriv    = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC)resolve_gl_sym("glGetFramebufferAttachmentParameteriv");
         real_glGetFramebufferAttachmentParameterivEXT = (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVEXTPROC)resolve_gl_sym("glGetFramebufferAttachmentParameterivEXT");
+        real_glGetStringi                             = (PFNGLGETSTRINGIPROC)resolve_gl_sym("glGetStringi");
 
         real_glCreateMemoryObjectsEXT     = (PFNGLCREATEMEMORYOBJECTSEXTPROC)resolve_gl_sym("glCreateMemoryObjectsEXT");
         real_glDeleteMemoryObjectsEXT     = (PFNGLDELETEMEMORYOBJECTSEXTPROC)resolve_gl_sym("glDeleteMemoryObjectsEXT");
@@ -103,8 +105,40 @@ SHIM_INTERNAL void bind_logical_fbos_for_context(ContextEntry *ce, const WindowS
     real_glBindFramebuffer(GL_READ_FRAMEBUFFER, read_target);
 }
 
+static bool ext_token_in_list(const char *exts, const char *name) {
+    if (!exts || !name || name[0] == '\0') return false;
+    size_t len = strlen(name);
+    const char *p = exts;
+    while ((p = strstr(p, name)) != NULL) {
+        bool start_ok = (p == exts || p[-1] == ' ');
+        bool end_ok = (p[len] == '\0' || p[len] == ' ');
+        if (start_ok && end_ok) return true;
+        p += len;
+    }
+    return false;
+}
+
+static bool has_gl_extension(const char *name) {
+    if (!name || !real_glGetString) return false;
+    const char *ver = (const char *)real_glGetString(GL_VERSION);
+    int major = ver ? atoi(ver) : 0;
+    if (major >= 3 && real_glGetIntegerv && real_glGetStringi) {
+        GLint num_exts = 0;
+        real_glGetIntegerv(GL_NUM_EXTENSIONS, &num_exts);
+        for (GLint i = 0; i < num_exts; i++) {
+            const char *ext = (const char *)real_glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (ext && strcmp(ext, name) == 0) return true;
+        }
+        return false;
+    }
+    const char *exts = (const char *)real_glGetString(GL_EXTENSIONS);
+    return ext_token_in_list(exts, name);
+}
+
 SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
-    if (!real_glCreateMemoryObjectsEXT || !real_glImportMemoryFdEXT ||
+    if (!real_glGetIntegerv || !real_glGenTextures ||
+        !real_glBindTexture || !real_glTexParameteri ||
+        !real_glCreateMemoryObjectsEXT || !real_glImportMemoryFdEXT ||
         (!real_glTextureStorageMem2DEXT && !real_glTexStorageMem2DEXT) ||
         !real_glGenSemaphoresEXT || !real_glImportSemaphoreFdEXT ||
         !real_glSignalSemaphoreEXT || !real_glWaitSemaphoreEXT ||
@@ -116,6 +150,19 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
         return false;
     }
 
+    static const char *const req_exts[] = {
+        "GL_EXT_memory_object",
+        "GL_EXT_memory_object_fd",
+        "GL_EXT_semaphore",
+        "GL_EXT_semaphore_fd"
+    };
+    for (size_t i = 0; i < sizeof(req_exts) / sizeof(req_exts[0]); i++) {
+        if (!has_gl_extension(req_exts[i])) {
+            log_err("required GL interop extension missing: %s", req_exts[i]);
+            return false;
+        }
+    }
+
     if (ce->has_gl_interop) {
         destroy_context_gl_interop(ce, true);
     }
@@ -123,6 +170,13 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
     GLint prev_tex = 0, prev_rbo = 0;
     real_glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
     real_glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rbo);
+
+    memset(ce->gl_mem, 0, sizeof(ce->gl_mem));
+    memset(ce->gl_tex, 0, sizeof(ce->gl_tex));
+    memset(ce->gl_rbo, 0, sizeof(ce->gl_rbo));
+    memset(ce->gl_fbo, 0, sizeof(ce->gl_fbo));
+    memset(ce->gl_sem_gl_done, 0, sizeof(ce->gl_sem_gl_done));
+    memset(ce->gl_sem_vk_done, 0, sizeof(ce->gl_sem_vk_done));
 
     GLsizei n_slots = (GLsizei)g_slot_count;
     real_glCreateMemoryObjectsEXT(n_slots, ce->gl_mem);
@@ -132,6 +186,17 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
     real_glGenSemaphoresEXT(n_slots, ce->gl_sem_gl_done);
     real_glGenSemaphoresEXT(n_slots, ce->gl_sem_vk_done);
     ce->has_gl_interop = true;
+
+    for (uint32_t i = 0; i < g_slot_count; i++) {
+        if (ce->gl_mem[i] == 0 || ce->gl_tex[i] == 0 || ce->gl_rbo[i] == 0 ||
+            ce->gl_fbo[i] == 0 || ce->gl_sem_gl_done[i] == 0 || ce->gl_sem_vk_done[i] == 0) {
+            log_err("failed to allocate GL interop object handles (slot %u: mem=%u tex=%u rbo=%u fbo=%u sem_gl=%u sem_vk=%u)",
+                    i, ce->gl_mem[i], ce->gl_tex[i], ce->gl_rbo[i], ce->gl_fbo[i],
+                    ce->gl_sem_gl_done[i], ce->gl_sem_vk_done[i]);
+            surf->gl_errors++;
+            goto fail;
+        }
+    }
 
     for (uint32_t i = 0; i < g_slot_count; i++) {
         VkMemoryGetFdInfoKHR fd_info = {
@@ -153,11 +218,13 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
         }
         real_glImportMemoryFdEXT(ce->gl_mem[i], surf->interop_mem_size[i],
                                  GL_HANDLE_TYPE_OPAQUE_FD_EXT, mem_fd);
-        GLenum ge = real_glGetError();
-        if (ge != GL_NO_ERROR) {
-            log_err("glImportMemoryFdEXT(slot %d) GL error 0x%x", i, ge);
-            surf->gl_errors++;
-            goto fail;
+        if (g_check_gl_errors && real_glGetError) {
+            GLenum ge = real_glGetError();
+            if (ge != GL_NO_ERROR) {
+                log_err("glImportMemoryFdEXT(slot %d) GL error 0x%x", i, ge);
+                surf->gl_errors++;
+                goto fail;
+            }
         }
 
         real_glBindTexture(GL_TEXTURE_2D, ce->gl_tex[i]);
@@ -171,11 +238,13 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
             real_glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, GL_RGBA8,
                                       (GLsizei)surf->width, (GLsizei)surf->height, ce->gl_mem[i], 0);
         }
-        ge = real_glGetError();
-        if (ge != GL_NO_ERROR) {
-            log_err("glTextureStorageMem2DEXT(slot %d) GL error 0x%x", i, ge);
-            surf->gl_errors++;
-            goto fail;
+        if (g_check_gl_errors && real_glGetError) {
+            GLenum ge = real_glGetError();
+            if (ge != GL_NO_ERROR) {
+                log_err("glTextureStorageMem2DEXT(slot %d) GL error 0x%x", i, ge);
+                surf->gl_errors++;
+                goto fail;
+            }
         }
 
         real_glBindRenderbuffer(GL_RENDERBUFFER, ce->gl_rbo[i]);
@@ -216,11 +285,13 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
         }
         real_glImportSemaphoreFdEXT(ce->gl_sem_vk_done[i], GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd_vk_done);
 
-        ge = real_glGetError();
-        if (ge != GL_NO_ERROR) {
-            log_err("glImportSemaphoreFdEXT(slot %d) GL error 0x%x", i, ge);
-            surf->gl_errors++;
-            goto fail;
+        if (g_check_gl_errors && real_glGetError) {
+            GLenum ge = real_glGetError();
+            if (ge != GL_NO_ERROR) {
+                log_err("glImportSemaphoreFdEXT(slot %d) GL error 0x%x", i, ge);
+                surf->gl_errors++;
+                goto fail;
+            }
         }
     }
 
