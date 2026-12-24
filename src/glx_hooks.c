@@ -823,9 +823,40 @@ void glXDestroyContext(Display *dpy, GLXContext ctx) {
                 if (real_glXMakeCurrent) real_glXMakeCurrent(dpy, None, NULL);
                 clear_tls_bindings();
             } else if (local_ce.has_gl_interop && local_ce.pbuf != None && real_glXMakeCurrent) {
+                SavedGlxBinding prev_binding = {
+                    .dpy = real_glXGetCurrentDisplay ? real_glXGetCurrentDisplay() : NULL,
+                    .ctx = real_glXGetCurrentContext ? real_glXGetCurrentContext() : NULL,
+                    .draw = real_glXGetCurrentDrawable ? real_glXGetCurrentDrawable() : None,
+                    .read = real_glXGetCurrentReadDrawable ? real_glXGetCurrentReadDrawable() : None
+                };
+                if (prev_binding.read == None) prev_binding.read = prev_binding.draw;
+
                 if (real_glXMakeCurrent(dpy, local_ce.pbuf, ctx)) {
                     destroy_context_gl_interop(&local_ce, true);
-                    real_glXMakeCurrent(dpy, None, NULL);
+                    if (prev_binding.ctx != NULL && prev_binding.ctx != ctx) {
+                        Display *rdpy = prev_binding.dpy ? prev_binding.dpy : dpy;
+                        Bool restored = (prev_binding.draw != prev_binding.read && real_glXMakeContextCurrent)
+                            ? real_glXMakeContextCurrent(rdpy, prev_binding.draw, prev_binding.read, prev_binding.ctx)
+                            : real_glXMakeCurrent(rdpy, prev_binding.draw, prev_binding.ctx);
+                        if (restored) {
+                            if (tls_ctx != NULL && tls_draw_surf != NULL && tls_ctx->has_gl_interop) {
+                                WindowSurface *cur_surf = tls_draw_surf;
+                                surf_lock(cur_surf);
+                                if (cur_surf->initialized && !cur_surf->shim_disabled) {
+                                    bind_logical_fbos_for_context(tls_ctx, cur_surf);
+                                }
+                                surf_unlock(cur_surf);
+                            }
+                        } else {
+                            real_glXMakeCurrent(dpy, None, NULL);
+                            clear_tls_bindings();
+                        }
+                    } else {
+                        real_glXMakeCurrent(dpy, None, NULL);
+                        if (prev_binding.ctx == ctx) {
+                            clear_tls_bindings();
+                        }
+                    }
                 } else {
                     destroy_context_gl_interop(&local_ce, false);
                 }

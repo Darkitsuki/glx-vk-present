@@ -9,6 +9,7 @@
 #include <time.h>
 #include <pthread.h>
 #include <dlfcn.h>
+#include <dirent.h>
 
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -434,6 +435,46 @@ barrier_sync:
     return NULL;
 }
 
+static int count_open_fds(void) {
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) return -1;
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        count++;
+    }
+    closedir(dir);
+    return count;
+}
+
+static Window create_test_window(Display *dpy, int screen, XVisualInfo *vi, Colormap cmap,
+                                 int w, int h, bool override_redirect, const char *title) {
+    XSetWindowAttributes swa;
+    memset(&swa, 0, sizeof(swa));
+    swa.colormap = cmap;
+    swa.event_mask = StructureNotifyMask | KeyPressMask;
+    unsigned long mask = CWColormap | CWEventMask;
+    if (override_redirect) {
+        swa.override_redirect = True;
+        mask |= CWOverrideRedirect;
+    }
+    Window win = XCreateWindow(
+        dpy, RootWindow(dpy, screen),
+        0, 0, (unsigned int)w, (unsigned int)h, 0,
+        vi->depth, InputOutput, vi->visual,
+        mask, &swa
+    );
+    if (win != None) {
+        if (title) XStoreName(dpy, win, title);
+        XMapWindow(dpy, win);
+        XSync(dpy, False);
+    }
+    return win;
+}
+
 int main(int argc, char **argv) {
     XInitThreads();
 
@@ -448,6 +489,10 @@ int main(int argc, char **argv) {
     bool test_fault_handoff = false;
     bool test_multi_window = false;
     bool test_gl_error_preserve = false;
+    bool test_stress = false;
+    int stress_resizes = 60;
+    int stress_contexts = 40;
+    int stress_windows = 24;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
@@ -474,6 +519,17 @@ int main(int argc, char **argv) {
             test_multi_window = true;
         } else if (strcmp(argv[i], "--test-gl-error-preserve") == 0) {
             test_gl_error_preserve = true;
+        } else if (strcmp(argv[i], "--test-stress") == 0) {
+            test_stress = true;
+        } else if (strcmp(argv[i], "--stress-resizes") == 0 && i + 1 < argc) {
+            stress_resizes = atoi(argv[++i]);
+            if (stress_resizes < 1) stress_resizes = 1;
+        } else if (strcmp(argv[i], "--stress-contexts") == 0 && i + 1 < argc) {
+            stress_contexts = atoi(argv[++i]);
+            if (stress_contexts < 2) stress_contexts = 2;
+        } else if (strcmp(argv[i], "--stress-windows") == 0 && i + 1 < argc) {
+            stress_windows = atoi(argv[++i]);
+            if (stress_windows < 1) stress_windows = 1;
         }
     }
 
@@ -583,6 +639,302 @@ int main(int argc, char **argv) {
     }
 
     Colormap cmap = XCreateColormap(dpy, RootWindow(dpy, screen), vi->visual, AllocNone);
+
+    if (test_stress) {
+        unsigned long stress_errors = 0;
+        unsigned long stress_frames = 0;
+
+        Window win1 = create_test_window(dpy, screen, vi, cmap, 800, 600, true, "test_glx (stress)");
+        if (win1 == None) {
+            fprintf(stderr, "test_glx[stress]: ERROR create_test_window(win1) failed\n");
+            XFree(vi);
+            XFreeColormap(dpy, cmap);
+            XCloseDisplay(dpy);
+            return 1;
+        }
+
+        GLXContext ctx1 = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+        if (!ctx1 || !glXMakeCurrent(dpy, win1, ctx1)) {
+            fprintf(stderr, "test_glx[stress]: ERROR ctx1 create/make_current failed\n");
+            if (ctx1) glXDestroyContext(dpy, ctx1);
+            XDestroyWindow(dpy, win1);
+            XFree(vi);
+            XFreeColormap(dpy, cmap);
+            XCloseDisplay(dpy);
+            return 1;
+        }
+
+        /* Warmup frames before capturing FD baseline */
+        for (int f = 0; f < 3; f++) {
+            draw_triangle((float)(f * 15.0), 800, 600);
+            glXSwapBuffers(dpy, win1);
+            stress_frames++;
+            GLenum ge = glGetError();
+            if (ge != GL_NO_ERROR) {
+                fprintf(stderr, "test_glx[stress]: ERROR warmup frame %d GL error 0x%x\n", f, ge);
+                stress_errors++;
+            }
+        }
+        int fd_baseline = count_open_fds();
+
+        /* Phase 1: Continuous resize */
+        static const int resize_dims[4][2] = {
+            { 640, 480 },
+            { 960, 540 },
+            { 800, 600 },
+            { 512, 384 }
+        };
+        int cur_w = 800, cur_h = 600;
+        for (int r = 0; r < stress_resizes; r++) {
+            int tw = resize_dims[r % 4][0];
+            int th = resize_dims[r % 4][1];
+            XResizeWindow(dpy, win1, (unsigned int)tw, (unsigned int)th);
+            XSync(dpy, False);
+
+            Window root = None;
+            int gx = 0, gy = 0;
+            unsigned int gw = 0, gh = 0, gborder = 0, gdepth = 0;
+            if (!XGetGeometry(dpy, win1, &root, &gx, &gy, &gw, &gh, &gborder, &gdepth) ||
+                (int)gw != tw || (int)gh != th) {
+                fprintf(stderr, "test_glx[stress]: ERROR phase1 resize %d geometry mismatch (got %ux%u, expected %dx%d)\n",
+                        r, gw, gh, tw, th);
+                stress_errors++;
+            } else {
+                cur_w = tw;
+                cur_h = th;
+            }
+
+            for (int f = 0; f < 2; f++) {
+                draw_triangle((float)((r * 2 + f) * 7.0), cur_w, cur_h);
+                glXSwapBuffers(dpy, win1);
+                stress_frames++;
+                GLenum ge = glGetError();
+                GLint dfb = -1, rfb = -1;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                GLXDrawable cur_d = glXGetCurrentDrawable();
+                if (ge != GL_NO_ERROR || dfb != 0 || rfb != 0 || cur_d != win1) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase1 resize %d frame %d ge=0x%x dfb=%d rfb=%d draw=0x%lx\n",
+                            r, f, ge, dfb, rfb, (unsigned long)cur_d);
+                    stress_errors++;
+                }
+            }
+        }
+
+        /* Phase 2: Repeated non-current context create/destroy while ctx1 stays current */
+        PFNGLGENFRAMEBUFFERSPROC p_glGenFramebuffers =
+            (PFNGLGENFRAMEBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glGenFramebuffers");
+        PFNGLDELETEFRAMEBUFFERSPROC p_glDeleteFramebuffers =
+            (PFNGLDELETEFRAMEBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glDeleteFramebuffers");
+        PFNGLBINDFRAMEBUFFERPROC p_glBindFramebuffer =
+            (PFNGLBINDFRAMEBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glBindFramebuffer");
+        PFNGLFRAMEBUFFERTEXTURE2DPROC p_glFramebufferTexture2D =
+            (PFNGLFRAMEBUFFERTEXTURE2DPROC)glXGetProcAddressARB((const GLubyte *)"glFramebufferTexture2D");
+        PFNGLFRAMEBUFFERRENDERBUFFERPROC p_glFramebufferRenderbuffer =
+            (PFNGLFRAMEBUFFERRENDERBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glFramebufferRenderbuffer");
+        PFNGLCHECKFRAMEBUFFERSTATUSPROC p_glCheckFramebufferStatus =
+            (PFNGLCHECKFRAMEBUFFERSTATUSPROC)glXGetProcAddressARB((const GLubyte *)"glCheckFramebufferStatus");
+        PFNGLGENRENDERBUFFERSPROC p_glGenRenderbuffers =
+            (PFNGLGENRENDERBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glGenRenderbuffers");
+        PFNGLDELETERENDERBUFFERSPROC p_glDeleteRenderbuffers =
+            (PFNGLDELETERENDERBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glDeleteRenderbuffers");
+        PFNGLBINDRENDERBUFFERPROC p_glBindRenderbuffer =
+            (PFNGLBINDRENDERBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glBindRenderbuffer");
+        PFNGLRENDERBUFFERSTORAGEPROC p_glRenderbufferStorage =
+            (PFNGLRENDERBUFFERSTORAGEPROC)glXGetProcAddressARB((const GLubyte *)"glRenderbufferStorage");
+
+        int half = stress_contexts / 2;
+        for (int c = 0; c < half; c++) {
+            GLXContext ctx2 = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+            if (!ctx2 || !glXMakeCurrent(dpy, win1, ctx2)) {
+                fprintf(stderr, "test_glx[stress]: ERROR phase2a iter %d ctx2 bind failed\n", c);
+                if (ctx2) glXDestroyContext(dpy, ctx2);
+                stress_errors++;
+                continue;
+            }
+            for (int f = 0; f < 2; f++) {
+                draw_triangle((float)((c * 2 + f) * 11.0), cur_w, cur_h);
+                glXSwapBuffers(dpy, win1);
+                stress_frames++;
+            }
+            if (!glXMakeCurrent(dpy, win1, ctx1)) {
+                fprintf(stderr, "test_glx[stress]: ERROR phase2a iter %d ctx1 rebind failed\n", c);
+                stress_errors++;
+            }
+            /* Destroy non-current ctx2 while ctx1 remains current */
+            glXDestroyContext(dpy, ctx2);
+
+            GLXContext cur_c = glXGetCurrentContext();
+            GLXDrawable cur_d = glXGetCurrentDrawable();
+            GLint dfb = -1, rfb = -1;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+            if (cur_c != ctx1 || cur_d != win1 || dfb != 0 || rfb != 0) {
+                fprintf(stderr, "test_glx[stress]: ERROR phase2a iter %d post-destroy state mismatch ctx=%p draw=0x%lx dfb=%d rfb=%d\n",
+                        c, (void *)cur_c, (unsigned long)cur_d, dfb, rfb);
+                stress_errors++;
+            }
+            for (int f = 0; f < 2; f++) {
+                draw_triangle((float)((c * 2 + f) * 13.0), cur_w, cur_h);
+                glXSwapBuffers(dpy, win1);
+                stress_frames++;
+                GLenum ge = glGetError();
+                if (ge != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase2a iter %d frame %d GL error 0x%x\n", c, f, ge);
+                    stress_errors++;
+                }
+            }
+        }
+
+        if (!p_glGenFramebuffers || !p_glDeleteFramebuffers || !p_glBindFramebuffer ||
+            !p_glFramebufferTexture2D || !p_glFramebufferRenderbuffer || !p_glCheckFramebufferStatus ||
+            !p_glGenRenderbuffers || !p_glDeleteRenderbuffers || !p_glBindRenderbuffer || !p_glRenderbufferStorage) {
+            fprintf(stderr, "test_glx[stress]: ERROR FBO entrypoints missing for phase2b\n");
+            stress_errors++;
+        } else {
+            GLuint app_fbo = 0, app_tex = 0, app_rbo = 0;
+            p_glGenFramebuffers(1, &app_fbo);
+            glGenTextures(1, &app_tex);
+            glBindTexture(GL_TEXTURE_2D, app_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 640, 480, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            p_glGenRenderbuffers(1, &app_rbo);
+            p_glBindRenderbuffer(GL_RENDERBUFFER, app_rbo);
+            p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 640, 480);
+            p_glBindFramebuffer(GL_FRAMEBUFFER, app_fbo);
+            p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, app_tex, 0);
+            p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, app_rbo);
+            if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                fprintf(stderr, "test_glx[stress]: ERROR phase2b app_fbo incomplete\n");
+                stress_errors++;
+            }
+            p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+            for (int c = half; c < stress_contexts; c++) {
+                p_glBindFramebuffer(GL_FRAMEBUFFER, app_fbo);
+                draw_triangle((float)(c * 9.0), 640, 480);
+
+                Window win_tmp = create_test_window(dpy, screen, vi, cmap, 320, 240, true, "test_glx (stress tmp)");
+                GLXContext ctx2 = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+                if (win_tmp == None || !ctx2 || !glXMakeCurrent(dpy, win_tmp, ctx2)) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase2b iter %d win_tmp/ctx2 failed\n", c);
+                    if (ctx2) glXDestroyContext(dpy, ctx2);
+                    if (win_tmp != None) XDestroyWindow(dpy, win_tmp);
+                    stress_errors++;
+                    glXMakeCurrent(dpy, win1, ctx1);
+                    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    continue;
+                }
+                draw_triangle((float)(c * 17.0), 320, 240);
+                glXSwapBuffers(dpy, win_tmp);
+                stress_frames++;
+
+                if (!glXMakeCurrent(dpy, win1, ctx1)) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase2b iter %d ctx1 rebind failed\n", c);
+                    stress_errors++;
+                }
+                /* Destroy non-current ctx2 BEFORE win_tmp while ctx1 has app_fbo bound */
+                glXDestroyContext(dpy, ctx2);
+                XDestroyWindow(dpy, win_tmp);
+                XSync(dpy, False);
+
+                GLXContext cur_c = glXGetCurrentContext();
+                GLXDrawable cur_d = glXGetCurrentDrawable();
+                GLint dfb = -1, rfb = -1;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                if (cur_c != ctx1 || cur_d != win1 || (GLuint)dfb != app_fbo || (GLuint)rfb != app_fbo) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase2b iter %d post-destroy state mismatch ctx=%p draw=0x%lx dfb=%d rfb=%d (expected %u)\n",
+                            c, (void *)cur_c, (unsigned long)cur_d, dfb, rfb, app_fbo);
+                    stress_errors++;
+                }
+                draw_triangle((float)(c * 19.0), 640, 480);
+                p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                draw_triangle((float)(c * 23.0), cur_w, cur_h);
+                glXSwapBuffers(dpy, win1);
+                stress_frames++;
+                GLenum ge = glGetError();
+                if (ge != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase2b iter %d GL error 0x%x\n", c, ge);
+                    stress_errors++;
+                }
+            }
+
+            p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            p_glDeleteFramebuffers(1, &app_fbo);
+            p_glDeleteRenderbuffers(1, &app_rbo);
+            glDeleteTextures(1, &app_tex);
+        }
+
+        /* Phase 3: Repeated window create/destroy (> MAX_SURFACES) */
+        if (!glXMakeCurrent(dpy, None, NULL)) {
+            fprintf(stderr, "test_glx[stress]: ERROR phase3 unbind ctx1 failed\n");
+            stress_errors++;
+        }
+        for (int w = 0; w < stress_windows; w++) {
+            Window win_k = create_test_window(dpy, screen, vi, cmap, 400, 300, true, "test_glx (stress win)");
+            GLXContext ctx_k = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+            if (win_k == None || !ctx_k || !glXMakeCurrent(dpy, win_k, ctx_k)) {
+                fprintf(stderr, "test_glx[stress]: ERROR phase3 iter %d create/bind failed\n", w);
+                if (ctx_k) glXDestroyContext(dpy, ctx_k);
+                if (win_k != None) XDestroyWindow(dpy, win_k);
+                stress_errors++;
+                continue;
+            }
+            for (int f = 0; f < 2; f++) {
+                draw_triangle((float)((w * 2 + f) * 21.0), 400, 300);
+                glXSwapBuffers(dpy, win_k);
+                stress_frames++;
+                GLenum ge = glGetError();
+                if (ge != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase3 iter %d frame %d GL error 0x%x\n", w, f, ge);
+                    stress_errors++;
+                }
+            }
+            /* Destroy ctx_k BEFORE XDestroyWindow(win_k) for clean WSI teardown order */
+            glXDestroyContext(dpy, ctx_k);
+            XDestroyWindow(dpy, win_k);
+            XSync(dpy, False);
+        }
+
+        if (!glXMakeCurrent(dpy, win1, ctx1)) {
+            fprintf(stderr, "test_glx[stress]: ERROR phase3 final ctx1 rebind failed\n");
+            stress_errors++;
+        } else {
+            for (int f = 0; f < 5; f++) {
+                draw_triangle((float)(f * 30.0), cur_w, cur_h);
+                glXSwapBuffers(dpy, win1);
+                stress_frames++;
+                GLenum ge = glGetError();
+                if (ge != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[stress]: ERROR phase3 final frame %d GL error 0x%x\n", f, ge);
+                    stress_errors++;
+                }
+            }
+        }
+
+        /* Phase 4: FD leak check & clean teardown */
+        int fd_after = count_open_fds();
+        int fd_delta = (fd_baseline >= 0 && fd_after >= 0) ? (fd_after - fd_baseline) : 999;
+        if (fd_baseline < 0 || fd_after < 0 || fd_delta > 2) {
+            fprintf(stderr, "test_glx[stress]: ERROR FD leak detected (baseline=%d after=%d delta=%d)\n",
+                    fd_baseline, fd_after, fd_delta);
+            stress_errors++;
+        }
+
+        printf("test_glx[stress]: resizes=%d contexts=%d windows=%d frames=%lu fd_baseline=%d fd_after=%d fd_delta=%d errors=%lu\n",
+               stress_resizes, stress_contexts, stress_windows, stress_frames,
+               fd_baseline, fd_after, fd_delta, stress_errors);
+
+        glXMakeCurrent(dpy, None, NULL);
+        glXDestroyContext(dpy, ctx1);
+        XDestroyWindow(dpy, win1);
+        XFree(vi);
+        XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+        return (stress_errors == 0 && stress_frames > 0) ? 0 : 1;
+    }
     XSetWindowAttributes swa;
     memset(&swa, 0, sizeof(swa));
     swa.colormap = cmap;
