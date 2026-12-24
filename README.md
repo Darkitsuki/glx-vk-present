@@ -1,8 +1,8 @@
 # glx-vk-present
 
-Zero-copy **GLX -> Vulkan Present** `LD_PRELOAD` shim (`libglx_vk_present.so`) for Linux / XWayland NVIDIA Hybrid PRIME systems.
+Zero-host-copy **GLX -> Vulkan Present** `LD_PRELOAD` shim (`libglx_vk_present.so`) for Linux / XWayland NVIDIA Hybrid PRIME systems.
 
-Recreates NVIDIA Windows' *"Layered on DXGI"* presentation model on Linux by isolating OpenGL/GLX rendering onto an offscreen interop ring buffer and presenting through **Vulkan Xlib WSI** with explicit synchronization (`GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd`).
+Recreates NVIDIA Windows' *"Layered on DXGI"* presentation model on Linux by isolating OpenGL/GLX rendering onto an offscreen external-memory interop ring buffer (eliminating GPU-to-CPU host readback) and presenting through **Vulkan Xlib WSI** via a GPU-side `vkCmdBlitImage` Y-flip with explicit synchronization (`GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd`).
 
 ---
 
@@ -20,12 +20,12 @@ App (GLX / LWJGL 2 / dlopen("libGL.so.1") + dlsym)
   │     ├─ Isolates GLXContext onto a compatible 1x1 GLXPbuffer
   │     └─ Redirects logical FBO 0 -> interop_fbo[cur] (GL_RGBA8 + GL_DEPTH24_STENCIL8)
   │
-  ├── OpenGL renders directly on NVIDIA GPU (zero-copy optimal-tiled VkImage)
+  ├── OpenGL renders directly on NVIDIA GPU (zero-host-copy optimal-tiled VkImage)
   │
   └── glXSwapBuffers
-        ├─ 1. glSignalSemaphoreEXT(sem_gl_done[cur], TRANSFER_SRC) + glFlush()
-        ├─ 2. vkWaitForFences(fence[cur]) + vkAcquireNextImageKHR()
-        ├─ 3. vkCmdBlitImage (Y-flip GL bottom-left -> Vulkan top-left) + vkQueueSubmit()
+        ├─ 1. vkWaitForFences(fence[cur]) + vkAcquireNextImageKHR()
+        ├─ 2. Record vkCmdBlitImage (Y-flip GL bottom-left -> Vulkan top-left)
+        ├─ 3. glSignalSemaphoreEXT(sem_gl_done[cur], TRANSFER_SRC) + glFlush() -> vkResetFences() + vkQueueSubmit()
         ├─ 4. vkQueuePresentKHR (FIFO_LATEST_READY_EXT / IMMEDIATE / MAILBOX / FIFO)
         └─ 5. Advance slot -> glWaitSemaphoreEXT(sem_vk_done[next], COLOR_ATTACHMENT) + rebind FBO 0
 ```
@@ -34,7 +34,8 @@ App (GLX / LWJGL 2 / dlopen("libGL.so.1") + dlsym)
 
 ## Features
 
-- **Zero-Copy External Memory & Semaphore Interop:** Exports optimal-tiled `VkImage` ring buffers (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`, honoring `VkMemoryDedicatedRequirements` / `GL_DEDICATED_MEMORY_OBJECT_EXT`) and binary semaphores (`VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT`) into OpenGL with `glFlush()` (never `glFinish()`).
+- **Zero-Host-Copy External Memory & Semaphore Interop:** Exports optimal-tiled `VkImage` ring buffers (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`, honoring `VkMemoryDedicatedRequirements` / `GL_DEDICATED_MEMORY_OBJECT_EXT`) and binary semaphores (`VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT`) into OpenGL with `glFlush()` (never `glFinish()`), avoiding GPU-to-CPU host readback while performing a GPU-side `vkCmdBlitImage` Y-flip into the Vulkan swapchain image.
+- **Automatic Native GLX Fallback:** On unrecoverable interop or Vulkan errors (in `glXMake[Context]Current`, `glXSwapBuffers`, or swapchain recreation), tears down the failed Vulkan surface, latches per-surface native pass-through (`shim_disabled`), rebinds the context directly to the X11 drawable, restores logical FBO/buffer bindings, and forwards subsequent `glXSwapBuffers` / `glXSwapInterval*` calls natively.
 - **LWJGL 2 / `dlopen` Compatibility:** Safe `dlsym` interposition (lock-free `dlvsym` resolution, `_Thread_local` re-entrancy guard, `dladdr` driver-caller bypass, and `RTLD_LOCAL` handle capture) plus GLX 1.3 `GLXWindow -> X11 Window` mapping (`glXCreateWindow`, `glXDestroyWindow`, `glXGetCurrentDrawable`, `glXGetCurrentReadDrawable`).
 - **Complete FBO 0 Interception:** Independent per-context `GL_READ_FRAMEBUFFER` / `GL_DRAW_FRAMEBUFFER` tracking across `glBindFramebuffer`, `glBindFramebufferEXT`, `glBindFramebufferARB`, `glDrawBuffer`, `glDrawBuffers`, `glDrawBuffersARB`, `glReadBuffer`, `glGetIntegerv` (`GL_FRAMEBUFFER_BINDING`, `GL_DRAW_FRAMEBUFFER_BINDING`, `GL_READ_FRAMEBUFFER_BINDING`, `GL_DRAW_BUFFER`, `GL_DRAW_BUFFER0`, `GL_READ_BUFFER`), and `glGetFramebufferAttachmentParameteriv` / `EXT`, with a `GL_DEPTH24_STENCIL8` renderbuffer recreated on resize.
 - **Multi-Window, Multi-Context & Thread Handoff:** Mutex-protected `WindowSurface` / `ContextEntry` tables with `_Thread_local` active bindings for lock-free GL state hooks and zero-churn cross-thread `glXMakeCurrent` handoffs (e.g., Forge splash screen thread -> main render thread).
@@ -112,6 +113,32 @@ GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-stage2 --seconds 3
 # LWJGL 2 simulation: dlopen("libGL.so.1", RTLD_LAZY|RTLD_LOCAL) + dlsym()
 # with GLX 1.3 glXCreateWindow / glXMakeContextCurrent / glXSwapBuffers + profiler
 GLX_VK_PROFILE=1 GLX_VK_ONLY_COMM=test_glx ./run-with-shim.sh ./test_glx --test-dlsym --seconds 3
+```
+
+### Fault-Injection Tests
+
+Build the compile-gated fault-injection library (`-DGLX_VK_ENABLE_FAULT_INJECT`) to verify transient `OUT_OF_DATE` recovery and native GLX fallback paths. Production `libglx_vk_present.so` compiles all fault hooks out to `(0)` with zero hot-path overhead.
+
+```bash
+make libglx_vk_present_fi.so
+```
+
+`test_glx` supports `--test-fault`, `--test-fault-handoff` (two-context handoff), and `--frames N` (default `25`), controlled by `GLX_VK_FAULT_POINT` (`acquire_out_of_date_zero_geom`, `acquire_double_out_of_date`, `acquire_surface_lost`, `queue_submit_fail`, `sync_interop_makecurrent`, `handoff_ring_refresh`, `recreate_create_sc_fail`, `recreate_sync_interop_fail`, `present_surface_lost`, `sync_interop_swap`), `GLX_VK_FAULT_AT` (1-indexed hit count, default `1`), and `GLX_VK_FAULT_COUNT` (consecutive triggers, `-1` for persistent, default `1`):
+
+```bash
+# Single-context vkQueueSubmit failure -> clean fallback to native GLX
+env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
+  __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only \
+  LD_PRELOAD="$PWD/libglx_vk_present_fi.so" \
+  GLX_VK_DEBUG=1 GLX_VK_FAULT_POINT=queue_submit_fail GLX_VK_FAULT_AT=5 GLX_VK_FAULT_COUNT=1 \
+  timeout 5s ./test_glx --test-fault --frames 25
+
+# Two-context handoff ring refresh failure -> native fallback on both contexts
+env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
+  __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only \
+  LD_PRELOAD="$PWD/libglx_vk_present_fi.so" \
+  GLX_VK_DEBUG=1 GLX_VK_FAULT_POINT=handoff_ring_refresh GLX_VK_FAULT_AT=1 GLX_VK_FAULT_COUNT=1 \
+  timeout 5s ./test_glx --test-fault-handoff
 ```
 
 ---

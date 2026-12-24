@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build and lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgl-dev \
+            libx11-dev \
+            libvulkan-dev \
+            cppcheck \
+            shellcheck
+
+      - name: Build production and fault-injection targets (-Werror)
+        run: |
+          make clean all CFLAGS="-Wall -Wextra -Werror -O2"
+          make libglx_vk_present_fi.so CFLAGS="-Wall -Wextra -Werror -O2"
+
+      - name: Verify zero fault-injection symbols in production .so
+        run: |
+          ! nm -C libglx_vk_present.so | grep -i fault
+
+      - name: Run shellcheck
+        run: |
+          shellcheck run-with-shim.sh
+
+      - name: Run cppcheck
+        run: |
+          cppcheck --enable=warning,performance,portability \
+            --suppress=missingIncludeSystem \
+            --inline-suppr \
+            --error-exitcode=1 \
+            glx_vk_present.c probe.c test_glx.c
+
+      - name: Check portability (no hardcoded /home/ paths)
+        run: |
+          ! git grep -n '/home/' -- '*.c' '*.h' '*.sh' '*.md' 'Makefile'
