@@ -8,6 +8,7 @@
 #include <math.h>
 #include <time.h>
 #include <pthread.h>
+#include <dlfcn.h>
 
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -191,6 +192,7 @@ int main(int argc, char **argv) {
     int width = 800;
     int height = 600;
     bool test_stage2 = false;
+    bool test_dlsym = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
@@ -201,6 +203,8 @@ int main(int argc, char **argv) {
             height = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--test-stage2") == 0) {
             test_stage2 = true;
+        } else if (strcmp(argv[i], "--test-dlsym") == 0) {
+            test_dlsym = true;
         }
     }
 
@@ -259,14 +263,101 @@ int main(int argc, char **argv) {
 
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
-    XStoreName(dpy, win, test_stage2 ? "test_glx (Stage 2)" : "test_glx (GLX -> Vulkan Present)");
+    XStoreName(dpy, win, test_dlsym ? "test_glx (dlsym)" : (test_stage2 ? "test_glx (Stage 2)" : "test_glx (GLX -> Vulkan Present)"));
     XMapWindow(dpy, win);
     XSync(dpy, False);
 
     GLXContext ctx = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
-    if (!ctx || !glXMakeCurrent(dpy, win, ctx)) {
-        fprintf(stderr, "test_glx: context creation / glXMakeCurrent failed\n");
-        if (ctx) glXDestroyContext(dpy, ctx);
+    if (!ctx) {
+        fprintf(stderr, "test_glx: glXCreateNewContext failed\n");
+        XDestroyWindow(dpy, win);
+        XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+        return 1;
+    }
+
+    if (test_dlsym) {
+        typedef Bool (*PFN_MakeCurrent)(Display *, GLXDrawable, GLXContext);
+        typedef Bool (*PFN_MakeContextCurrent)(Display *, GLXDrawable, GLXDrawable, GLXContext);
+        typedef void (*PFN_SwapBuffers)(Display *, GLXDrawable);
+        typedef __GLXextFuncPtr (*PFN_GetProcAddressARB)(const GLubyte *);
+        typedef void (*PFN_DestroyContext)(Display *, GLXContext);
+
+        void *libgl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!libgl) {
+            fprintf(stderr, "test_glx[dlsym]: ERROR dlopen(libGL.so.1) failed: %s\n", dlerror());
+            glXDestroyContext(dpy, ctx);
+            XDestroyWindow(dpy, win);
+            XFreeColormap(dpy, cmap);
+            XCloseDisplay(dpy);
+            return 1;
+        }
+
+        PFN_MakeCurrent        p_mc  = (PFN_MakeCurrent)dlsym(libgl, "glXMakeCurrent");
+        PFN_MakeContextCurrent p_mcc = (PFN_MakeContextCurrent)dlsym(libgl, "glXMakeContextCurrent");
+        PFN_SwapBuffers        p_sb  = (PFN_SwapBuffers)dlsym(libgl, "glXSwapBuffers");
+        PFN_GetProcAddressARB  p_gpa = (PFN_GetProcAddressARB)dlsym(libgl, "glXGetProcAddressARB");
+        PFN_DestroyContext     p_dc  = (PFN_DestroyContext)dlsym(libgl, "glXDestroyContext");
+
+        if (!p_mc || !p_mcc || !p_sb || !p_gpa || !p_dc) {
+            fprintf(stderr, "test_glx[dlsym]: ERROR dlsym resolution failed\n");
+            dlclose(libgl);
+            glXDestroyContext(dpy, ctx);
+            XDestroyWindow(dpy, win);
+            XFreeColormap(dpy, cmap);
+            XCloseDisplay(dpy);
+            return 1;
+        }
+
+        unsigned long dlsym_errors = 0;
+        if (!p_mc(dpy, win, ctx) || !p_mcc(dpy, win, win, ctx)) {
+            fprintf(stderr, "test_glx[dlsym]: ERROR glXMakeCurrent/glXMakeContextCurrent failed\n");
+            dlsym_errors++;
+        }
+
+        printf("test_glx[dlsym]: GL_RENDERER = %s\n", (const char *)glGetString(GL_RENDERER));
+        printf("test_glx[dlsym]: GL_VERSION  = %s\n", (const char *)glGetString(GL_VERSION));
+
+        PFNGLBINDFRAMEBUFFERPROC p_bind_fb =
+            (PFNGLBINDFRAMEBUFFERPROC)p_gpa((const GLubyte *)"glBindFramebuffer");
+        if (p_bind_fb) p_bind_fb(GL_FRAMEBUFFER, 0);
+
+        GLint fb = -1;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+        if (fb != 0) {
+            fprintf(stderr, "test_glx[dlsym]: ERROR expected spoofed FBO 0, got %d\n", fb);
+            dlsym_errors++;
+        }
+
+        double t0 = now_sec();
+        unsigned long frames = 0;
+        while (max_seconds <= 0.0 || (now_sec() - t0) < max_seconds) {
+            draw_triangle((float)((now_sec() - t0) * 90.0), width, height);
+            GLenum ge = glGetError();
+            if (ge != GL_NO_ERROR) {
+                fprintf(stderr, "test_glx[dlsym]: frame %lu GL error 0x%x\n", frames, ge);
+                dlsym_errors++;
+            }
+            p_sb(dpy, win);
+            frames++;
+        }
+
+        double elapsed = now_sec() - t0;
+        printf("test_glx[dlsym]: elapsed=%.3fs frames=%lu fps=%.1f gl_errors=%lu\n",
+               elapsed, frames, (elapsed > 0.0) ? ((double)frames / elapsed) : 0.0, dlsym_errors);
+
+        p_mc(dpy, None, NULL);
+        p_dc(dpy, ctx);
+        dlclose(libgl);
+        XDestroyWindow(dpy, win);
+        XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+        return (dlsym_errors == 0 && frames > 0) ? 0 : 1;
+    }
+
+    if (!glXMakeCurrent(dpy, win, ctx)) {
+        fprintf(stderr, "test_glx: glXMakeCurrent failed\n");
+        glXDestroyContext(dpy, ctx);
         XDestroyWindow(dpy, win);
         XFreeColormap(dpy, cmap);
         XCloseDisplay(dpy);

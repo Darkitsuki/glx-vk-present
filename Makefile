@@ -4,7 +4,7 @@ CFLAGS  := -Wall -Wextra -O2
 GL_X11_VK_CFLAGS := $(shell pkg-config --cflags gl x11 vulkan)
 GL_X11_VK_LIBS   := $(shell pkg-config --libs gl x11 vulkan)
 GL_X11_CFLAGS    := $(shell pkg-config --cflags gl x11)
-GL_X11_LIBS      := $(shell pkg-config --libs gl x11) -lm -lpthread
+GL_X11_LIBS      := $(shell pkg-config --libs gl x11) -lm -lpthread -ldl
 SHIM_CFLAGS      := $(shell pkg-config --cflags x11 vulkan) -fPIC
 SHIM_LIBS        := $(shell pkg-config --libs x11 vulkan) -ldl -lpthread
 

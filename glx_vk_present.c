@@ -10,6 +10,8 @@
 #include <strings.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <dlfcn.h>
 #include <pthread.h>
 
@@ -124,30 +126,95 @@ typedef enum {
     PM_OVERRIDE_FIFO
 } PresentModeOverride;
 
+typedef void *(*PFN_dlsym)(void *, const char *);
+
+static pthread_once_t g_cfg_once = PTHREAD_ONCE_INIT;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static PFN_dlsym g_real_dlsym = NULL;
+static void *g_dlopen_gl_handle = NULL;
+static _Thread_local int tls_in_dlsym = 0;
+
 static bool g_debug = false;
 static bool g_disable = false;
+static bool g_comm_filtered = false;
 static PresentModeOverride g_pm_override = PM_OVERRIDE_AUTO;
 static int g_pending_swap_interval = 1;
 
-static void log_msg(const char *fmt, ...) {
-    if (!g_debug) return;
+static pid_t g_pid = 0;
+static char g_proc_comm[64] = "unknown";
+static int g_log_fd = -1;
+
+static PFN_dlsym get_real_dlsym(void) {
+    PFN_dlsym fn = __atomic_load_n(&g_real_dlsym, __ATOMIC_ACQUIRE);
+    if (fn) return fn;
+    fn = (PFN_dlsym)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+    if (!fn) fn = (PFN_dlsym)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    if (!fn) fn = (PFN_dlsym)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.0");
+    __atomic_store_n(&g_real_dlsym, fn, __ATOMIC_RELEASE);
+    return fn;
+}
+
+static void write_all_fd(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)n;
+    }
+}
+
+static void log_vprintf(bool is_err, bool force_write, const char *fmt, va_list ap) {
+    if (g_comm_filtered) return;
+    bool to_file = (g_log_fd >= 0) && (force_write || is_err || g_debug);
+    bool to_stderr = is_err || g_debug;
+    if (!to_file && !to_stderr) return;
+
+    char buf[1024];
+    int prefix_len = snprintf(
+        buf, sizeof(buf),
+        is_err ? "[glx-vk][pid=%d comm=%s] ERROR: " : "[glx-vk][pid=%d comm=%s] ",
+        (int)g_pid, g_proc_comm
+    );
+    if (prefix_len < 0) return;
+    size_t pos = (size_t)prefix_len;
+    if (pos >= sizeof(buf) - 2) pos = sizeof(buf) - 2;
+
+    int msg_len = vsnprintf(buf + pos, sizeof(buf) - pos - 1, fmt, ap);
+    if (msg_len > 0) {
+        size_t avail = sizeof(buf) - pos - 1;
+        pos += ((size_t)msg_len < avail) ? (size_t)msg_len : avail;
+    }
+    buf[pos++] = '\n';
+
+    if (to_file) write_all_fd(g_log_fd, buf, pos);
+    if (to_stderr) write_all_fd(STDERR_FILENO, buf, pos);
+}
+
+static void log_always(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "[glx-vk] ");
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    log_vprintf(false, true, fmt, ap);
+    va_end(ap);
+}
+
+static void log_msg(const char *fmt, ...) {
+    if (!g_debug || g_comm_filtered) return;
+    va_list ap;
+    va_start(ap, fmt);
+    log_vprintf(false, false, fmt, ap);
     va_end(ap);
 }
 
 static void log_err(const char *fmt, ...) {
+    if (g_comm_filtered) return;
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "[glx-vk] ERROR: ");
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    log_vprintf(true, true, fmt, ap);
     va_end(ap);
 }
 
@@ -164,33 +231,61 @@ static const char *present_mode_str(VkPresentModeKHR m) {
     }
 }
 
-static void *resolve_glx_sym(const char *name) {
-    void *p = dlsym(RTLD_NEXT, name);
-    if (!p && real_glXGetProcAddressARB) {
-        p = (void *)real_glXGetProcAddressARB((const GLubyte *)name);
+static void read_proc_comm(void) {
+    g_pid = getpid();
+    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, g_proc_comm, sizeof(g_proc_comm) - 1);
+        close(fd);
+        if (n > 0) {
+            g_proc_comm[n] = '\0';
+            while (n > 0 && (g_proc_comm[n - 1] == '\n' || g_proc_comm[n - 1] == '\r')) {
+                g_proc_comm[--n] = '\0';
+            }
+            if (n > 0) return;
+        }
     }
-    return p;
+    snprintf(g_proc_comm, sizeof(g_proc_comm), "unknown");
 }
 
-static void *resolve_gl_sym(const char *name) {
-    void *p = NULL;
-    if (real_glXGetProcAddressARB) {
-        p = (void *)real_glXGetProcAddressARB((const GLubyte *)name);
-    } else if (real_glXGetProcAddress) {
-        p = (void *)real_glXGetProcAddress((const GLubyte *)name);
+static bool comm_matches_filter(const char *comm, const char *filter) {
+    if (!filter || filter[0] == '\0') return true;
+    const char *p = filter;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len > 0 && strlen(comm) == len && memcmp(comm, start, len) == 0) {
+            return true;
+        }
     }
-    if (!p) {
-        p = dlsym(RTLD_NEXT, name);
-    }
-    return p;
+    return false;
 }
 
-static void init_shim_once(void) {
+static void init_config_impl(void) {
+    read_proc_comm();
+
+    const char *only_comm = getenv("GLX_VK_ONLY_COMM");
+    if (only_comm && only_comm[0] != '\0' && !comm_matches_filter(g_proc_comm, only_comm)) {
+        g_disable = true;
+        g_comm_filtered = true;
+        return;
+    }
+
     const char *dbg = getenv("GLX_VK_DEBUG");
     if (dbg && strcmp(dbg, "1") == 0) g_debug = true;
 
     const char *dis = getenv("GLX_VK_DISABLE");
     if (dis && strcmp(dis, "1") == 0) g_disable = true;
+
+    const char *log_path = getenv("GLX_VK_LOG");
+    if (log_path && log_path[0] != '\0') {
+        g_log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    }
 
     const char *pm = getenv("GLX_VK_PRESENT_MODE");
     if (pm && pm[0] != '\0') {
@@ -210,41 +305,105 @@ static void init_shim_once(void) {
         }
     }
 
-    real_glXGetProcAddress     = (PFN_glXGetProcAddress)dlsym(RTLD_NEXT, "glXGetProcAddress");
-    real_glXGetProcAddressARB  = (PFN_glXGetProcAddress)dlsym(RTLD_NEXT, "glXGetProcAddressARB");
-    real_glXMakeCurrent        = (PFN_glXMakeCurrent)resolve_glx_sym("glXMakeCurrent");
-    real_glXMakeContextCurrent = (PFN_glXMakeContextCurrent)resolve_glx_sym("glXMakeContextCurrent");
-    real_glXSwapBuffers        = (PFN_glXSwapBuffers)resolve_glx_sym("glXSwapBuffers");
-    real_glXDestroyContext     = (PFN_glXDestroyContext)resolve_glx_sym("glXDestroyContext");
-    real_glXQueryContext       = (PFN_glXQueryContext)resolve_glx_sym("glXQueryContext");
-    real_glXChooseFBConfig     = (PFN_glXChooseFBConfig)resolve_glx_sym("glXChooseFBConfig");
-    real_glXGetFBConfigAttrib  = (PFN_glXGetFBConfigAttrib)resolve_glx_sym("glXGetFBConfigAttrib");
-    real_glXCreatePbuffer      = (PFN_glXCreatePbuffer)resolve_glx_sym("glXCreatePbuffer");
-    real_glXDestroyPbuffer     = (PFN_glXDestroyPbuffer)resolve_glx_sym("glXDestroyPbuffer");
-    real_glXSwapIntervalEXT    = (PFN_glXSwapIntervalEXT)resolve_glx_sym("glXSwapIntervalEXT");
-    real_glXSwapIntervalMESA   = (PFN_glXSwapIntervalMESA)resolve_glx_sym("glXSwapIntervalMESA");
-    real_glXSwapIntervalSGI    = (PFN_glXSwapIntervalSGI)resolve_glx_sym("glXSwapIntervalSGI");
-
-    real_glGetIntegerv         = (PFN_glGetIntegerv)resolve_gl_sym("glGetIntegerv");
-    real_glDrawBuffer          = (PFN_glDrawBuffer)resolve_gl_sym("glDrawBuffer");
-    real_glReadBuffer          = (PFN_glReadBuffer)resolve_gl_sym("glReadBuffer");
-    real_glViewport            = (PFN_glViewport)resolve_gl_sym("glViewport");
-    real_glScissor             = (PFN_glScissor)resolve_gl_sym("glScissor");
-    real_glFlush               = (PFN_glFlush)resolve_gl_sym("glFlush");
-    real_glGetError            = (PFN_glGetError)resolve_gl_sym("glGetError");
-    real_glGetString           = (PFN_glGetString)resolve_gl_sym("glGetString");
-    real_glGenTextures         = (PFN_glGenTextures)resolve_gl_sym("glGenTextures");
-    real_glDeleteTextures      = (PFN_glDeleteTextures)resolve_gl_sym("glDeleteTextures");
-    real_glBindTexture         = (PFN_glBindTexture)resolve_gl_sym("glBindTexture");
-    real_glTexParameteri       = (PFN_glTexParameteri)resolve_gl_sym("glTexParameteri");
-
     if (g_disable) {
         log_msg("GLX_VK_DISABLE=1 active: pure passthrough mode");
+    } else if (g_debug || g_log_fd >= 0) {
+        log_always("activated (debug=%d present_mode=%s only_comm=%s)",
+                   g_debug ? 1 : 0,
+                   (pm && pm[0] != '\0') ? pm : "auto",
+                   (only_comm && only_comm[0] != '\0') ? only_comm : "*");
     }
+}
+
+static void init_config_once(void) {
+    pthread_once(&g_cfg_once, init_config_impl);
+}
+
+__attribute__((constructor))
+static void shim_constructor(void) {
+    init_config_once();
+}
+
+static void *resolve_via_real_dlsym(const char *name) {
+    PFN_dlsym r_dlsym = get_real_dlsym();
+    if (!r_dlsym) return NULL;
+
+    void *p = r_dlsym(RTLD_NEXT, name);
+    if (!p) {
+        void *h = __atomic_load_n(&g_dlopen_gl_handle, __ATOMIC_ACQUIRE);
+        if (h) p = r_dlsym(h, name);
+    }
+    if (!p) {
+        void *h = dlopen("libGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (h) {
+            p = r_dlsym(h, name);
+            dlclose(h);
+        }
+    }
+    return p;
+}
+
+static void *resolve_glx_sym(const char *name) {
+    void *p = resolve_via_real_dlsym(name);
+    if (!p && real_glXGetProcAddressARB) {
+        p = (void *)real_glXGetProcAddressARB((const GLubyte *)name);
+    }
+    return p;
+}
+
+static void *resolve_gl_sym(const char *name) {
+    void *p = NULL;
+    if (real_glXGetProcAddressARB) {
+        p = (void *)real_glXGetProcAddressARB((const GLubyte *)name);
+    } else if (real_glXGetProcAddress) {
+        p = (void *)real_glXGetProcAddress((const GLubyte *)name);
+    }
+    if (!p) {
+        p = resolve_via_real_dlsym(name);
+    }
+    return p;
+}
+
+static void resolve_core_syms(void) {
+    tls_in_dlsym++;
+    if (!real_glXGetProcAddress)     real_glXGetProcAddress     = (PFN_glXGetProcAddress)resolve_via_real_dlsym("glXGetProcAddress");
+    if (!real_glXGetProcAddressARB)  real_glXGetProcAddressARB  = (PFN_glXGetProcAddress)resolve_via_real_dlsym("glXGetProcAddressARB");
+    if (!real_glXMakeCurrent)        real_glXMakeCurrent        = (PFN_glXMakeCurrent)resolve_glx_sym("glXMakeCurrent");
+    if (!real_glXMakeContextCurrent) real_glXMakeContextCurrent = (PFN_glXMakeContextCurrent)resolve_glx_sym("glXMakeContextCurrent");
+    if (!real_glXSwapBuffers)        real_glXSwapBuffers        = (PFN_glXSwapBuffers)resolve_glx_sym("glXSwapBuffers");
+    if (!real_glXDestroyContext)     real_glXDestroyContext     = (PFN_glXDestroyContext)resolve_glx_sym("glXDestroyContext");
+    if (!real_glXQueryContext)       real_glXQueryContext       = (PFN_glXQueryContext)resolve_glx_sym("glXQueryContext");
+    if (!real_glXChooseFBConfig)     real_glXChooseFBConfig     = (PFN_glXChooseFBConfig)resolve_glx_sym("glXChooseFBConfig");
+    if (!real_glXGetFBConfigAttrib)  real_glXGetFBConfigAttrib  = (PFN_glXGetFBConfigAttrib)resolve_glx_sym("glXGetFBConfigAttrib");
+    if (!real_glXCreatePbuffer)      real_glXCreatePbuffer      = (PFN_glXCreatePbuffer)resolve_glx_sym("glXCreatePbuffer");
+    if (!real_glXDestroyPbuffer)     real_glXDestroyPbuffer     = (PFN_glXDestroyPbuffer)resolve_glx_sym("glXDestroyPbuffer");
+    if (!real_glXSwapIntervalEXT)    real_glXSwapIntervalEXT    = (PFN_glXSwapIntervalEXT)resolve_glx_sym("glXSwapIntervalEXT");
+    if (!real_glXSwapIntervalMESA)   real_glXSwapIntervalMESA   = (PFN_glXSwapIntervalMESA)resolve_glx_sym("glXSwapIntervalMESA");
+    if (!real_glXSwapIntervalSGI)    real_glXSwapIntervalSGI    = (PFN_glXSwapIntervalSGI)resolve_glx_sym("glXSwapIntervalSGI");
+
+    if (!real_glGetIntegerv)         real_glGetIntegerv         = (PFN_glGetIntegerv)resolve_gl_sym("glGetIntegerv");
+    if (!real_glDrawBuffer)          real_glDrawBuffer          = (PFN_glDrawBuffer)resolve_gl_sym("glDrawBuffer");
+    if (!real_glReadBuffer)          real_glReadBuffer          = (PFN_glReadBuffer)resolve_gl_sym("glReadBuffer");
+    if (!real_glViewport)            real_glViewport            = (PFN_glViewport)resolve_gl_sym("glViewport");
+    if (!real_glScissor)             real_glScissor             = (PFN_glScissor)resolve_gl_sym("glScissor");
+    if (!real_glFlush)               real_glFlush               = (PFN_glFlush)resolve_gl_sym("glFlush");
+    if (!real_glGetError)            real_glGetError            = (PFN_glGetError)resolve_gl_sym("glGetError");
+    if (!real_glGetString)           real_glGetString           = (PFN_glGetString)resolve_gl_sym("glGetString");
+    if (!real_glGenTextures)         real_glGenTextures         = (PFN_glGenTextures)resolve_gl_sym("glGenTextures");
+    if (!real_glDeleteTextures)      real_glDeleteTextures      = (PFN_glDeleteTextures)resolve_gl_sym("glDeleteTextures");
+    if (!real_glBindTexture)         real_glBindTexture         = (PFN_glBindTexture)resolve_gl_sym("glBindTexture");
+    if (!real_glTexParameteri)       real_glTexParameteri       = (PFN_glTexParameteri)resolve_gl_sym("glTexParameteri");
+    tls_in_dlsym--;
+}
+
+static void init_shim_once(void) {
+    init_config_once();
+    resolve_core_syms();
 }
 
 static void resolve_gl_ext_procs(void) {
     if (real_glBindFramebuffer) return;
+    tls_in_dlsym++;
     real_glBindFramebuffer                        = (PFNGLBINDFRAMEBUFFERPROC)resolve_gl_sym("glBindFramebuffer");
     real_glBindFramebufferEXT                     = (PFNGLBINDFRAMEBUFFEREXTPROC)resolve_gl_sym("glBindFramebufferEXT");
     real_glGenFramebuffers                        = (PFNGLGENFRAMEBUFFERSPROC)resolve_gl_sym("glGenFramebuffers");
@@ -273,6 +432,7 @@ static void resolve_gl_ext_procs(void) {
     real_glSignalSemaphoreEXT         = (PFNGLSIGNALSEMAPHOREEXTPROC)resolve_gl_sym("glSignalSemaphoreEXT");
     real_glWaitSemaphoreEXT           = (PFNGLWAITSEMAPHOREEXTPROC)resolve_gl_sym("glWaitSemaphoreEXT");
     real_glGetUnsignedBytei_vEXT      = (PFNGLGETUNSIGNEDBYTEI_VEXTPROC)resolve_gl_sym("glGetUnsignedBytei_vEXT");
+    tls_in_dlsym--;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1364,6 +1524,10 @@ static void shim_destructor(void) {
             g_surfaces[i].logged_teardown = true;
         }
     }
+    if (g_log_fd >= 0) {
+        close(g_log_fd);
+        g_log_fd = -1;
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1401,6 +1565,9 @@ static void apply_swap_interval_locked(WindowSurface *surf, int interval) {
 static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read,
                                 GLXContext ctx, bool use_context_current) {
     pthread_once(&g_init_once, init_shim_once);
+    if (!real_glXMakeCurrent || !real_glXMakeContextCurrent) {
+        resolve_core_syms();
+    }
 
     if (g_disable) {
         return use_context_current
@@ -1427,6 +1594,10 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
     /* Only intercept when draw == read and draw is a real X11 Window */
     XWindowAttributes wa;
     if (draw != read || !query_x11_window(dpy, draw, &wa)) {
+        if (draw != read) {
+            log_msg("glXMakeContextCurrent(draw=0x%lx != read=0x%lx): passing through",
+                    (unsigned long)draw, (unsigned long)read);
+        }
         Bool res = use_context_current
             ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
             : real_glXMakeCurrent(dpy, draw, ctx);
@@ -2123,6 +2294,9 @@ static __GLXextFuncPtr lookup_hook(const char *name) {
 
 __GLXextFuncPtr glXGetProcAddress(const GLubyte *procName) {
     pthread_once(&g_init_once, init_shim_once);
+    if (!real_glXGetProcAddress && !real_glXGetProcAddressARB) {
+        resolve_core_syms();
+    }
     if (!g_disable) {
         __GLXextFuncPtr hook = lookup_hook((const char *)procName);
         if (hook) return hook;
@@ -2134,6 +2308,9 @@ __GLXextFuncPtr glXGetProcAddress(const GLubyte *procName) {
 
 __GLXextFuncPtr glXGetProcAddressARB(const GLubyte *procName) {
     pthread_once(&g_init_once, init_shim_once);
+    if (!real_glXGetProcAddressARB && !real_glXGetProcAddress) {
+        resolve_core_syms();
+    }
     if (!g_disable) {
         __GLXextFuncPtr hook = lookup_hook((const char *)procName);
         if (hook) return hook;
@@ -2141,4 +2318,45 @@ __GLXextFuncPtr glXGetProcAddressARB(const GLubyte *procName) {
     if (real_glXGetProcAddressARB) return real_glXGetProcAddressARB(procName);
     if (real_glXGetProcAddress) return real_glXGetProcAddress(procName);
     return NULL;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Safe dlsym interposition (for LWJGL 2 dlopen("libGL.so.1") + dlsym)        */
+/* -------------------------------------------------------------------------- */
+
+static bool caller_is_gl_driver(void *ret_addr) {
+    Dl_info dli;
+    if (!dladdr(ret_addr, &dli) || !dli.dli_fname) return false;
+    return (strstr(dli.dli_fname, "libGLX") != NULL ||
+            strstr(dli.dli_fname, "libGLdispatch") != NULL ||
+            strstr(dli.dli_fname, "libEGL") != NULL ||
+            strstr(dli.dli_fname, "libnvidia-") != NULL);
+}
+
+void *dlsym(void *handle, const char *symbol) {
+    PFN_dlsym r_dlsym = get_real_dlsym();
+    if (!r_dlsym) return NULL;
+
+    if (handle == RTLD_NEXT || tls_in_dlsym > 0) {
+        return r_dlsym(handle, symbol);
+    }
+
+    tls_in_dlsym++;
+    init_config_once();
+
+    if (!g_disable) {
+        void *hook = (void *)lookup_hook(symbol);
+        if (hook != NULL && !caller_is_gl_driver(__builtin_return_address(0))) {
+            if (handle != NULL && handle != RTLD_DEFAULT && handle != RTLD_NEXT &&
+                strncmp(symbol, "glX", 3) == 0) {
+                __atomic_store_n(&g_dlopen_gl_handle, handle, __ATOMIC_RELEASE);
+            }
+            tls_in_dlsym--;
+            return hook;
+        }
+    }
+
+    void *res = r_dlsym(handle, symbol);
+    tls_in_dlsym--;
+    return res;
 }
