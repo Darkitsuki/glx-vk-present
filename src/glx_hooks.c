@@ -384,9 +384,10 @@ static void finalize_deferred_context_unlocked(Display *dpy, ContextEntry *local
 }
 
 /* If this thread is about to leave a context marked destroy_pending, delete its GL interop
- * objects while the context is still bound & alive on this thread. Called with NO locks held. */
-static void prepare_leave_current_context_unlocked(ContextEntry *prev_ce, GLXContext new_ctx) {
-    if (!prev_ce) return;
+ * objects while the context is still bound & alive on this thread. Called with NO locks held.
+ * Returns true iff GL interop was actually torn down (and must be rolled back if MakeCurrent fails). */
+static bool prepare_leave_current_context_unlocked(ContextEntry *prev_ce, GLXContext new_ctx) {
+    if (!prev_ce) return false;
     bool leaving_pending = false;
     pthread_mutex_lock(&g_registry_lock);
     if (prev_ce->in_use && prev_ce->ctx != new_ctx && prev_ce->destroy_pending) {
@@ -395,8 +396,12 @@ static void prepare_leave_current_context_unlocked(ContextEntry *prev_ce, GLXCon
     pthread_mutex_unlock(&g_registry_lock);
     if (leaving_pending && prev_ce->has_gl_interop) {
         destroy_context_gl_interop(prev_ce, true);
+        return true;
     }
+    return false;
 }
+
+static void rollback_failed_leave_context_unlocked(Display *dpy, ContextEntry *prev_ce);
 
 /* Commit per-thread current ownership after real_glXMakeCurrent succeeds, and finalize
  * any previously-bound context whose destruction was deferred. Called with NO locks held. */
@@ -467,6 +472,11 @@ static Bool fallback_rebind_native_unlocked(Display *dpy, GLXDrawable draw, GLXD
                 clear_tls_bindings();
             }
             tls_active_ce = prev_binding->tls_active_ce;
+            if (prev_binding->tls_ctx != NULL && !prev_binding->tls_ctx->has_gl_interop &&
+                prev_binding->tls_draw_surf != NULL &&
+                prev_binding->tls_draw_surf->initialized && !prev_binding->tls_draw_surf->shim_disabled) {
+                rollback_failed_leave_context_unlocked(pdpy, prev_binding->tls_active_ce);
+            }
         } else {
             if (real_glXMakeCurrent) real_glXMakeCurrent(dpy, None, NULL);
             clear_tls_bindings();
@@ -478,6 +488,70 @@ static Bool fallback_rebind_native_unlocked(Display *dpy, GLXDrawable draw, GLXD
         commit_context_switch_unlocked(dpy, prev_active, NULL, NULL);
     }
     return False;
+}
+
+/* Transactional rollback: if prepare_leave_current_context_unlocked() tore down prev_ce's
+ * GL interop before real_glXMakeCurrent() and that driver call returned False, prev_ce is
+ * still current on this thread. Recreate a fresh interop ring and re-sync GL interop so
+ * prev_ce remains fully functional until a subsequent unbind/switch succeeds.
+ * Must be called with NO locks held (preserves strict g_registry_lock -> surf_lock order). */
+static void rollback_failed_leave_context_unlocked(Display *dpy, ContextEntry *prev_ce) {
+    if (!prev_ce || prev_ce != tls_active_ce) return;
+
+    WindowSurface *surf = NULL;
+    pthread_mutex_lock(&g_registry_lock);
+    if (prev_ce->in_use && prev_ce->is_current && prev_ce->surf != NULL) {
+        surf = prev_ce->surf;
+    }
+    pthread_mutex_unlock(&g_registry_lock);
+    if (!surf) return;
+
+    bool need_native_fallback = false;
+    Window fallback_win = None;
+    surf_lock(surf);
+    fallback_win = surf->win;
+    if (surf->initialized && !surf->shim_disabled) {
+        if (surf->device != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(surf->device);
+        }
+        destroy_vk_interop_ring(surf);
+        if (!create_vk_interop_ring(surf, surf->sc_width, surf->sc_height) ||
+            !sync_context_interop(prev_ce, surf)) {
+            log_err("rollback_failed_leave_context: interop restore failed (win=0x%lx); falling back to native GLX",
+                    (unsigned long)surf->win);
+            if (prev_ce->has_gl_interop) {
+                destroy_context_gl_interop(prev_ce, true);
+            }
+            if (surf->last_ctx == prev_ce->ctx) {
+                surf->last_ctx = NULL;
+            }
+            surf->shim_disabled = true;
+            teardown_surface_vk_locked(surf);
+            need_native_fallback = true;
+        } else {
+            tls_ctx = prev_ce;
+            tls_draw_surf = surf;
+            tls_read_surf = surf;
+            log_msg("rolled back failed leave for destroy_pending ctx %p on win=0x%lx (gen=%lu)",
+                    (void *)prev_ce->ctx, (unsigned long)surf->win, (unsigned long)surf->interop_gen);
+        }
+    }
+    surf_unlock(surf);
+
+    if (need_native_fallback) {
+        pthread_mutex_lock(&g_registry_lock);
+        if (prev_ce->surf == surf) {
+            if (surf->ref_count > 0) surf->ref_count--;
+            prev_ce->surf = NULL;
+        }
+        pthread_mutex_unlock(&g_registry_lock);
+
+        GLXDrawable draw_d = (tls_draw_drawable != None) ? tls_draw_drawable : (GLXDrawable)fallback_win;
+        GLXDrawable read_d = (tls_read_drawable != None) ? tls_read_drawable : draw_d;
+        fallback_rebind_native_unlocked(
+            dpy, draw_d, read_d, prev_ce->ctx, prev_ce, draw_d != read_d, NULL
+        );
+    }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -501,13 +575,21 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
 
     /* Unbinding current context on this thread: never tear down WindowSurface! */
     if (ctx == NULL || draw == None) {
-        prepare_leave_current_context_unlocked(prev_ce, NULL);
-        Bool res = use_context_current
-            ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
-            : real_glXMakeCurrent(dpy, draw, ctx);
+        bool prepared_leave = prepare_leave_current_context_unlocked(prev_ce, NULL);
+        Bool res;
+        if (prepared_leave && FAULT_HIT(FP_UNBIND_MAKECURRENT_FAIL)) {
+            log_err("[fault-inject] forcing glXMakeCurrent(None) failure for destroy_pending context");
+            res = False;
+        } else {
+            res = use_context_current
+                ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
+                : real_glXMakeCurrent(dpy, draw, ctx);
+        }
         if (res) {
             clear_tls_bindings();
             commit_context_switch_unlocked(dpy, prev_ce, NULL, NULL);
+        } else if (prepared_leave) {
+            rollback_failed_leave_context_unlocked(dpy, prev_ce);
         }
         return res;
     }
@@ -534,13 +616,15 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
                     (unsigned long)read, read_mapped ? "yes" : "no", (unsigned long)x11_read,
                     draw_eq_read ? "yes" : "no");
         }
-        prepare_leave_current_context_unlocked(prev_ce, ctx);
+        bool prepared_leave = prepare_leave_current_context_unlocked(prev_ce, ctx);
         Bool res = use_context_current
             ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
             : real_glXMakeCurrent(dpy, draw, ctx);
         if (res) {
             clear_tls_bindings();
             commit_context_switch_unlocked(dpy, prev_ce, NULL, ctx);
+        } else if (prepared_leave) {
+            rollback_failed_leave_context_unlocked(dpy, prev_ce);
         }
         return res;
     }
@@ -567,7 +651,7 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         surf_unlock(existing_surf);
         pthread_mutex_unlock(&g_registry_lock);
 
-        prepare_leave_current_context_unlocked(prev_ce, ctx);
+        bool prepared_leave = prepare_leave_current_context_unlocked(prev_ce, ctx);
         Bool res = use_context_current
             ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
             : real_glXMakeCurrent(dpy, draw, ctx);
@@ -580,6 +664,8 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
                 restore_native_gl_state(existing_ce);
             }
             commit_context_switch_unlocked(dpy, prev_ce, existing_ce, ctx);
+        } else if (prepared_leave) {
+            rollback_failed_leave_context_unlocked(dpy, prev_ce);
         }
         return res;
     }
@@ -591,13 +677,15 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         if (!ce) {
             pthread_mutex_unlock(&g_registry_lock);
             log_err("context table full; falling back to native GLX");
-            prepare_leave_current_context_unlocked(prev_ce, ctx);
+            bool prepared_leave = prepare_leave_current_context_unlocked(prev_ce, ctx);
             Bool res = use_context_current
                 ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
                 : real_glXMakeCurrent(dpy, draw, ctx);
             if (res) {
                 clear_tls_bindings();
                 commit_context_switch_unlocked(dpy, prev_ce, NULL, ctx);
+            } else if (prepared_leave) {
+                rollback_failed_leave_context_unlocked(dpy, prev_ce);
             }
             return res;
         }
@@ -619,13 +707,15 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
                 memset(ce, 0, sizeof(*ce));
             }
             pthread_mutex_unlock(&g_registry_lock);
-            prepare_leave_current_context_unlocked(prev_ce, ctx);
+            bool prepared_leave = prepare_leave_current_context_unlocked(prev_ce, ctx);
             Bool res = use_context_current
                 ? real_glXMakeContextCurrent(dpy, draw, read, ctx)
                 : real_glXMakeCurrent(dpy, draw, ctx);
             if (res) {
                 clear_tls_bindings();
                 commit_context_switch_unlocked(dpy, prev_ce, NULL, ctx);
+            } else if (prepared_leave) {
+                rollback_failed_leave_context_unlocked(dpy, prev_ce);
             }
             return res;
         }
@@ -647,7 +737,21 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         .tls_read_drawable = tls_read_drawable
     };
 
-    prepare_leave_current_context_unlocked(prev_ce, ctx);
+    bool prepared_leave = prepare_leave_current_context_unlocked(prev_ce, ctx);
+
+    bool target_busy = false;
+    pthread_mutex_lock(&g_registry_lock);
+    if (ce->in_use && ce->is_current && !pthread_equal(ce->owner_tid, pthread_self())) {
+        target_busy = true;
+    }
+    pthread_mutex_unlock(&g_registry_lock);
+    if (target_busy) {
+        log_err("glXMakeCurrent: target context %p is already current on another thread", (void *)ctx);
+        if (prepared_leave) {
+            rollback_failed_leave_context_unlocked(dpy, prev_ce);
+        }
+        return False;
+    }
 
     /* Bind context to its offscreen 1x1 pbuffer with NO locks held */
     Bool ok = use_context_current
@@ -661,6 +765,8 @@ static Bool make_current_common(Display *dpy, GLXDrawable draw, GLXDrawable read
         if (res) {
             clear_tls_bindings();
             commit_context_switch_unlocked(dpy, prev_ce, ce, ctx);
+        } else if (prepared_leave) {
+            rollback_failed_leave_context_unlocked(dpy, prev_ce);
         }
         return res;
     }

@@ -251,6 +251,7 @@ static void init_config_impl(void) {
         else if (strcmp(fp_env, "present_surface_lost") == 0) g_fault_point = FP_PRESENT_SURFACE_LOST;
         else if (strcmp(fp_env, "recreate_create_sc_fail") == 0) g_fault_point = FP_RECREATE_CREATE_SC_FAIL;
         else if (strcmp(fp_env, "recreate_sync_interop_fail") == 0) g_fault_point = FP_RECREATE_SYNC_INTEROP_FAIL;
+        else if (strcmp(fp_env, "unbind_makecurrent_fail") == 0) g_fault_point = FP_UNBIND_MAKECURRENT_FAIL;
         else log_err("unknown GLX_VK_FAULT_POINT='%s'", fp_env);
     }
     const char *fa_env = getenv("GLX_VK_FAULT_AT");
