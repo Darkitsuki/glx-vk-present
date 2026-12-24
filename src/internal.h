@@ -194,6 +194,12 @@ typedef struct ContextEntry {
     GLXContext ctx;
     GLXPbuffer pbuf;
 
+    /* Cross-thread current-ownership & deferred destruction (guarded by g_registry_lock) */
+    bool is_current;
+    pthread_t owner_tid;
+    bool destroy_pending;
+    bool driver_destroyed;
+
     WindowSurface *surf;
     uint64_t surface_gen;
     bool has_gl_interop;
@@ -232,6 +238,7 @@ typedef struct {
     GLXDrawable    draw;
     GLXDrawable    read;
     ContextEntry  *tls_ctx;
+    ContextEntry  *tls_active_ce;
     WindowSurface *tls_draw_surf;
     WindowSurface *tls_read_surf;
     GLXDrawable    tls_draw_drawable;

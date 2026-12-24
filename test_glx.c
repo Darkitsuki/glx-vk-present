@@ -475,6 +475,162 @@ static Window create_test_window(Display *dpy, int screen, XVisualInfo *vi, Colo
     return win;
 }
 
+typedef struct {
+    Display *dpy;
+    int screen;
+    GLXFBConfig fbc;
+    XVisualInfo *vi;
+    Colormap cmap;
+    Window win;
+    GLXContext ctx2;
+    GLXContext ctx_next; /* non-NULL in Cycle 3 (Case 1b switch) */
+    int cycle;
+    bool rebind_midway;  /* true in Cycle 2 (Case 2 same-context rebind) */
+    pthread_barrier_t b_bound;
+    pthread_barrier_t b_destroyed;
+    bool thread_a_ok;
+    unsigned long frames_a;
+    unsigned long frames_b;
+    unsigned long errors_a;
+    unsigned long errors_b;
+} CtdCycleArgs;
+
+static void *ctd_thread_a(void *arg) {
+    CtdCycleArgs *ca = (CtdCycleArgs *)arg;
+    bool bound_ok = false;
+
+    if (!glXMakeCurrent(ca->dpy, ca->win, ca->ctx2)) {
+        fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR initial glXMakeCurrent(ctx2) failed\n", ca->cycle);
+        ca->errors_a++;
+    } else {
+        bound_ok = true;
+        for (int f = 0; f < 5; f++) {
+            draw_triangle((float)(f * 15.0), 640, 480);
+            glXSwapBuffers(ca->dpy, ca->win);
+            ca->frames_a++;
+            GLenum ge = glGetError();
+            if (ge != GL_NO_ERROR) {
+                fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR warmup frame %d GL error 0x%x\n", ca->cycle, f, ge);
+                ca->errors_a++;
+            }
+        }
+    }
+
+    ca->thread_a_ok = bound_ok;
+    pthread_barrier_wait(&ca->b_bound);
+    pthread_barrier_wait(&ca->b_destroyed);
+
+    if (bound_ok) {
+        for (int f = 0; f < 15; f++) {
+            if (ca->rebind_midway && f == 7) {
+                if (!glXMakeCurrent(ca->dpy, ca->win, ca->ctx2)) {
+                    fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR midway same-context rebind failed\n", ca->cycle);
+                    ca->errors_a++;
+                    break;
+                }
+            }
+            draw_triangle((float)((f + 5) * 15.0), 640, 480);
+            glXSwapBuffers(ca->dpy, ca->win);
+            ca->frames_a++;
+
+            GLenum ge = glGetError();
+            GLXContext cur_c = glXGetCurrentContext();
+            GLXDrawable cur_d = glXGetCurrentDrawable();
+            GLint dfb = -1, rfb = -1;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+            if (ge != GL_NO_ERROR || cur_c != ca->ctx2 || cur_d != ca->win || dfb != 0 || rfb != 0) {
+                fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR frame %d ge=0x%x ctx=%p (exp %p) draw=0x%lx dfb=%d rfb=%d\n",
+                        ca->cycle, f, ge, (void *)cur_c, (void *)ca->ctx2, (unsigned long)cur_d, dfb, rfb);
+                ca->errors_a++;
+            }
+        }
+
+        if (ca->ctx_next != NULL) {
+            /* Case 1b: switch directly from pending-destroy ctx2 to ctx_next on win */
+            if (!glXMakeCurrent(ca->dpy, ca->win, ca->ctx_next)) {
+                fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR switch to ctx_next failed\n", ca->cycle);
+                ca->errors_a++;
+            } else {
+                for (int f = 0; f < 5; f++) {
+                    draw_triangle((float)(f * 25.0), 640, 480);
+                    glXSwapBuffers(ca->dpy, ca->win);
+                    ca->frames_a++;
+                    GLenum ge = glGetError();
+                    GLint dfb = -1, rfb = -1;
+                    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                    if (ge != GL_NO_ERROR || dfb != 0 || rfb != 0) {
+                        fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR ctx_next frame %d ge=0x%x dfb=%d rfb=%d\n",
+                                ca->cycle, f, ge, dfb, rfb);
+                        ca->errors_a++;
+                    }
+                }
+            }
+            if (!glXMakeCurrent(ca->dpy, None, NULL)) {
+                fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR unbind ctx_next failed\n", ca->cycle);
+                ca->errors_a++;
+            }
+            glXDestroyContext(ca->dpy, ca->ctx_next);
+        } else {
+            /* Case 1a / Case 2: unbind ctx2 -> triggers deferred teardown */
+            if (!glXMakeCurrent(ca->dpy, None, NULL)) {
+                fprintf(stderr, "test_glx[ctd] cycle %d ThreadA: ERROR unbind ctx2 failed\n", ca->cycle);
+                ca->errors_a++;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *ctd_thread_b(void *arg) {
+    CtdCycleArgs *ca = (CtdCycleArgs *)arg;
+    pthread_barrier_wait(&ca->b_bound);
+
+    /* Destroy ctx2 from Thread B while Thread A still has ctx2 current */
+    glXDestroyContext(ca->dpy, ca->ctx2);
+
+    /* Create and bind ctx3 on win3 while ctx2 is destroy_pending (proves no slot reuse) */
+    Window win3 = create_test_window(ca->dpy, ca->screen, ca->vi, ca->cmap, 320, 240, true, "test_glx (ctd win3)");
+    GLXContext ctx3 = glXCreateNewContext(ca->dpy, ca->fbc, GLX_RGBA_TYPE, NULL, True);
+    bool ctx3_bound = false;
+    if (win3 == None || !ctx3 || !glXMakeCurrent(ca->dpy, win3, ctx3)) {
+        fprintf(stderr, "test_glx[ctd] cycle %d ThreadB: ERROR ctx3 create/bind failed\n", ca->cycle);
+        ca->errors_b++;
+    } else {
+        ctx3_bound = true;
+    }
+
+    pthread_barrier_wait(&ca->b_destroyed);
+
+    if (ctx3_bound) {
+        for (int f = 0; f < 10; f++) {
+            draw_triangle((float)(f * 20.0), 320, 240);
+            glXSwapBuffers(ca->dpy, win3);
+            ca->frames_b++;
+            GLenum ge = glGetError();
+            GLint dfb = -1, rfb = -1;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+            if (ge != GL_NO_ERROR || dfb != 0 || rfb != 0) {
+                fprintf(stderr, "test_glx[ctd] cycle %d ThreadB: ERROR ctx3 frame %d ge=0x%x dfb=%d rfb=%d\n",
+                        ca->cycle, f, ge, dfb, rfb);
+                ca->errors_b++;
+            }
+        }
+        if (!glXMakeCurrent(ca->dpy, None, NULL)) {
+            fprintf(stderr, "test_glx[ctd] cycle %d ThreadB: ERROR unbind ctx3 failed\n", ca->cycle);
+            ca->errors_b++;
+        }
+    }
+    if (ctx3) glXDestroyContext(ca->dpy, ctx3);
+    if (win3 != None) {
+        XDestroyWindow(ca->dpy, win3);
+        XSync(ca->dpy, False);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     XInitThreads();
 
@@ -490,6 +646,7 @@ int main(int argc, char **argv) {
     bool test_multi_window = false;
     bool test_gl_error_preserve = false;
     bool test_stress = false;
+    bool test_cross_thread_destroy = false;
     int stress_resizes = 60;
     int stress_contexts = 40;
     int stress_windows = 24;
@@ -521,6 +678,8 @@ int main(int argc, char **argv) {
             test_gl_error_preserve = true;
         } else if (strcmp(argv[i], "--test-stress") == 0) {
             test_stress = true;
+        } else if (strcmp(argv[i], "--test-cross-thread-destroy") == 0) {
+            test_cross_thread_destroy = true;
         } else if (strcmp(argv[i], "--stress-resizes") == 0 && i + 1 < argc) {
             stress_resizes = atoi(argv[++i]);
             if (stress_resizes < 1) stress_resizes = 1;
@@ -934,6 +1093,108 @@ int main(int argc, char **argv) {
         XFreeColormap(dpy, cmap);
         XCloseDisplay(dpy);
         return (stress_errors == 0 && stress_frames > 0) ? 0 : 1;
+    }
+
+    if (test_cross_thread_destroy) {
+        unsigned long ctd_errors = 0;
+        unsigned long ctd_frames = 0;
+
+        /* Warmup cycle so one-time driver/X11/Vulkan FDs settle before fd_baseline */
+        Window win_w = create_test_window(dpy, screen, vi, cmap, 320, 240, true, "test_glx (ctd warmup)");
+        GLXContext ctx_w = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+        if (win_w == None || !ctx_w || !glXMakeCurrent(dpy, win_w, ctx_w)) {
+            fprintf(stderr, "test_glx[ctd]: ERROR warmup setup failed\n");
+            ctd_errors++;
+        } else {
+            for (int f = 0; f < 2; f++) {
+                draw_triangle((float)(f * 15.0), 320, 240);
+                glXSwapBuffers(dpy, win_w);
+            }
+            glXMakeCurrent(dpy, None, NULL);
+        }
+        if (ctx_w) glXDestroyContext(dpy, ctx_w);
+        if (win_w != None) XDestroyWindow(dpy, win_w);
+        XSync(dpy, False);
+
+        int fd_baseline = count_open_fds();
+
+        for (int cyc = 0; cyc < 4; cyc++) {
+            Window win_c = create_test_window(dpy, screen, vi, cmap, 640, 480, true, "test_glx (ctd win)");
+            GLXContext ctx2 = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+            GLXContext ctx_next = (cyc == 3) ? glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True) : NULL;
+            if (win_c == None || !ctx2 || (cyc == 3 && !ctx_next)) {
+                fprintf(stderr, "test_glx[ctd] cycle %d: ERROR window/context creation failed\n", cyc);
+                if (ctx_next) glXDestroyContext(dpy, ctx_next);
+                if (ctx2) glXDestroyContext(dpy, ctx2);
+                if (win_c != None) XDestroyWindow(dpy, win_c);
+                ctd_errors++;
+                continue;
+            }
+
+            CtdCycleArgs ca;
+            memset(&ca, 0, sizeof(ca));
+            ca.dpy = dpy;
+            ca.screen = screen;
+            ca.fbc = fbc;
+            ca.vi = vi;
+            ca.cmap = cmap;
+            ca.win = win_c;
+            ca.ctx2 = ctx2;
+            ca.ctx_next = ctx_next;
+            ca.cycle = cyc;
+            ca.rebind_midway = (cyc == 2);
+
+            if (pthread_barrier_init(&ca.b_bound, NULL, 2) != 0 ||
+                pthread_barrier_init(&ca.b_destroyed, NULL, 2) != 0) {
+                fprintf(stderr, "test_glx[ctd] cycle %d: ERROR barrier init failed\n", cyc);
+                if (ctx_next) glXDestroyContext(dpy, ctx_next);
+                glXDestroyContext(dpy, ctx2);
+                XDestroyWindow(dpy, win_c);
+                ctd_errors++;
+                continue;
+            }
+
+            pthread_t th_a, th_b;
+            if (pthread_create(&th_a, NULL, ctd_thread_a, &ca) != 0) {
+                fprintf(stderr, "test_glx[ctd] cycle %d: ERROR pthread_create(A) failed\n", cyc);
+                ctd_errors++;
+            } else if (pthread_create(&th_b, NULL, ctd_thread_b, &ca) != 0) {
+                fprintf(stderr, "test_glx[ctd] cycle %d: ERROR pthread_create(B) failed\n", cyc);
+                pthread_barrier_wait(&ca.b_bound);
+                pthread_barrier_wait(&ca.b_destroyed);
+                pthread_join(th_a, NULL);
+                ctd_errors++;
+            } else {
+                pthread_join(th_a, NULL);
+                pthread_join(th_b, NULL);
+            }
+
+            pthread_barrier_destroy(&ca.b_bound);
+            pthread_barrier_destroy(&ca.b_destroyed);
+
+            /* Destroy win_c strictly after Thread A's deferred teardown completed */
+            XDestroyWindow(dpy, win_c);
+            XSync(dpy, False);
+
+            ctd_frames += ca.frames_a + ca.frames_b;
+            ctd_errors += ca.errors_a + ca.errors_b;
+        }
+
+        int fd_after = count_open_fds();
+        int fd_delta = (fd_baseline >= 0 && fd_after >= 0) ? (fd_after - fd_baseline) : 999;
+        if (fd_baseline < 0 || fd_after < 0 || fd_delta > 2) {
+            fprintf(stderr, "test_glx[ctd]: ERROR FD leak detected (baseline=%d after=%d delta=%d)\n",
+                    fd_baseline, fd_after, fd_delta);
+            ctd_errors++;
+        }
+
+        printf("test_glx[cross-thread-destroy]: cycles=4 frames=%lu fd_baseline=%d fd_after=%d fd_delta=%d errors=%lu\n",
+               ctd_frames, fd_baseline, fd_after, fd_delta, ctd_errors);
+
+        XFree(vi);
+        XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+        return (ctd_errors == 0 && ctd_frames > 0) ? 0 : 1;
     }
     XSetWindowAttributes swa;
     memset(&swa, 0, sizeof(swa));
