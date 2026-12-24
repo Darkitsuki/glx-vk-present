@@ -1,5 +1,7 @@
 # glx-vk-present
 
+[![CI](https://github.com/Darkitsuki/glx-vk-present/actions/workflows/ci.yml/badge.svg)](https://github.com/Darkitsuki/glx-vk-present/actions/workflows/ci.yml)
+
 Zero-host-copy **GLX -> Vulkan Present** `LD_PRELOAD` shim (`libglx_vk_present.so`) for Linux / XWayland NVIDIA Hybrid PRIME systems.
 
 Recreates NVIDIA Windows' *"Layered on DXGI"* presentation model on Linux by isolating OpenGL/GLX rendering onto an offscreen external-memory interop ring buffer (eliminating GPU-to-CPU host readback) and presenting through **Vulkan Xlib WSI** via a GPU-side `vkCmdBlitImage` Y-flip with explicit synchronization (`GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd`).
@@ -38,9 +40,26 @@ App (GLX / LWJGL 2 / dlopen("libGL.so.1") + dlsym)
 - **Automatic Native GLX Fallback:** On unrecoverable interop or Vulkan errors (in `glXMake[Context]Current`, `glXSwapBuffers`, or swapchain recreation), tears down the failed Vulkan surface, latches per-surface native pass-through (`shim_disabled`), rebinds the context directly to the X11 drawable, restores logical FBO/buffer bindings, and forwards subsequent `glXSwapBuffers` / `glXSwapInterval*` calls natively.
 - **LWJGL 2 / `dlopen` Compatibility:** Safe `dlsym` interposition (lock-free `dlvsym` resolution, `_Thread_local` re-entrancy guard, `dladdr` driver-caller bypass, and `RTLD_LOCAL` handle capture) plus GLX 1.3 `GLXWindow -> X11 Window` mapping (`glXCreateWindow`, `glXDestroyWindow`, `glXGetCurrentDrawable`, `glXGetCurrentReadDrawable`).
 - **Complete FBO 0 Interception:** Independent per-context `GL_READ_FRAMEBUFFER` / `GL_DRAW_FRAMEBUFFER` tracking across `glBindFramebuffer`, `glBindFramebufferEXT`, `glBindFramebufferARB`, `glDrawBuffer`, `glDrawBuffers`, `glDrawBuffersARB`, `glReadBuffer`, `glGetIntegerv` (`GL_FRAMEBUFFER_BINDING`, `GL_DRAW_FRAMEBUFFER_BINDING`, `GL_READ_FRAMEBUFFER_BINDING`, `GL_DRAW_BUFFER`, `GL_DRAW_BUFFER0`, `GL_READ_BUFFER`), and `glGetFramebufferAttachmentParameteriv` / `EXT`, with a `GL_DEPTH24_STENCIL8` renderbuffer recreated on resize.
-- **Multi-Window, Multi-Context & Thread Handoff:** Mutex-protected `WindowSurface` / `ContextEntry` tables with `_Thread_local` active bindings for lock-free GL state hooks and zero-churn cross-thread `glXMakeCurrent` handoffs (e.g., Forge splash screen thread -> main render thread).
+- **Multi-Window, Multi-Context & Thread Handoff:** Two-tier locking (`g_registry_lock` for fast in-memory table metadata + parallel per-surface `g_surface_locks[]` / `surf_lock` for Vulkan/interop/swap state, strictly ordered `g_registry_lock -> surf_lock` with `ref_count`/`tearing_down` slot pinning) so blocking Vulkan/X11/GLX calls never hold a global lock, paired with `_Thread_local` active bindings for lock-free GL state hooks and zero-churn cross-thread `glXMakeCurrent` handoffs (e.g., Forge splash screen thread -> main render thread).
 - **Dynamic Swap-Interval & Present Modes:** Hooks `glXSwapIntervalEXT`, `glXSwapIntervalMESA`, and `glXSwapIntervalSGI`; auto-enables `VK_EXT_present_mode_fifo_latest_ready` when advertised with graceful `FIFO` fallback.
 - **Zero-Stall Hot Path & Built-In Profiler:** Reactive resize on `VK_ERROR_OUT_OF_DATE_KHR` / `VK_SUBOPTIMAL_KHR` (no per-frame X11 round-trip), no per-frame `glGetError()`, configurable queue depth (`GLX_VK_SLOTS=2|3`), process filtering (`GLX_VK_ONLY_COMM`), atomic file logging (`GLX_VK_LOG`), and an opt-in `GLX_VK_PROFILE=1` per-stage micro-profiler.
+
+---
+
+## Project Layout
+
+| Path | Role |
+| :--- | :--- |
+| `src/internal.h` | Shared structs (`WindowSurface`, `ContextEntry`, `SavedGlxBinding`), `SHIM_INTERNAL` hidden-visibility macro, lock declarations, and compile-gated fault-injection macros |
+| `src/config_log.c` | Env-var config parsing, `g_registry_lock`, atomic file/stderr logging, profiler formatting, and fault-injection counters |
+| `src/vk_surface.c` | Vulkan instance/device/surface/swapchain/interop-ring lifecycle, parallel `g_surface_locks[]` (`surf_lock`/`surf_unlock`), and `WindowSurface` / `GLXWindow` tables |
+| `src/gl_interop.c` | Thread-safe GL extension resolution, external memory/semaphore import, native GL state restoration, and exported GL FBO/buffer hooks |
+| `src/glx_hooks.c` | `dlsym` interposition, `glXGetProcAddress*`, GLX lifecycle/swap hooks, and native GLX fallback orchestration |
+| `probe.c` | Standalone GL/Vulkan external-memory & semaphore extension + device UUID probe |
+| `test_glx.c` | Automated harness (baseline, Stage 2, `dlsym`/GLX 1.3, fault-injection, and multi-window contention modes) |
+| `run-with-shim.sh` | Portable NVIDIA PRIME offload + `LD_PRELOAD` launcher wrapper |
+| `Makefile` | Builds `probe`, `libglx_vk_present.so`, `test_glx`, and compile-gated `libglx_vk_present_fi.so` |
+| `.github/workflows/ci.yml` | GPU-free CI (`-Werror` builds, zero-fault production symbol check, `shellcheck`, `cppcheck`, portability check) |
 
 ---
 
@@ -113,6 +132,12 @@ GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-stage2 --seconds 3
 # LWJGL 2 simulation: dlopen("libGL.so.1", RTLD_LAZY|RTLD_LOCAL) + dlsym()
 # with GLX 1.3 glXCreateWindow / glXMakeContextCurrent / glXSwapBuffers + profiler
 GLX_VK_PROFILE=1 GLX_VK_ONLY_COMM=test_glx ./run-with-shim.sh ./test_glx --test-dlsym --seconds 3
+
+# Multi-window contention benchmark: 2 independent X11 Displays/Windows on 2 pthreads
+# (Win A swap_interval=1 with optional --win-a-load N; Win B swap_interval=0)
+./run-with-shim.sh ./test_glx --test-multi-window --seconds 3
+GLX_VK_PRESENT_MODE=fifo ./run-with-shim.sh ./test_glx --test-multi-window --seconds 3
+./run-with-shim.sh ./test_glx --test-multi-window --win-a-load 200 --seconds 3
 ```
 
 ### Fault-Injection Tests
@@ -154,6 +179,16 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
 - Runs at **`~1,440–3,230 FPS`** under `VK_PRESENT_MODE_FIFO_LATEST_READY_EXT` with `gl_errors=0`, `vk_errors=0`.
 - Verified live Hyprland tiled resize (`800x600 -> 943x1022`), split read/draw FBO blit, `glXSwapIntervalEXT(1 <-> 0)` present-mode switching, `pthread` cross-thread context handoff, and GLX 1.3 `GLXWindow` + `dlsym` interposition.
 
+### Multi-Window Contention (`g_lock` vs. Per-Surface `surf_lock`)
+3-trial medians on the single testbed above (144 Hz display, `--seconds 3`, all runs `gl_errors=0`; reproducible via `./run-with-shim.sh ./test_glx --test-multi-window --seconds 3`):
+
+| Mode | Window | Global `g_lock` Avg FPS | Per-Surface `surf_lock` Avg FPS | Tail Latency (`g_lock` -> `surf_lock`) | 1% Low FPS (`g_lock` -> `surf_lock`) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `GLX_VK_PRESENT_MODE=fifo` (`load=1`) | Win A (`si=1`) | `3.0` | **`144.0`** *(48×)* | max `1007.7` -> **`9.72 ms`** | `1.0` -> **`107.3`** |
+| `GLX_VK_PRESENT_MODE=fifo` (`load=1`) | Win B (`si=0`) | `2.0` | **`144.0`** *(72×)* | max `1038.2–3049.4` -> **`9.73 ms`** | `1.0` -> **`107.0`** |
+| `GLX_VK_PRESENT_MODE=auto` (`--win-a-load 200`) | Win A (`si=1`) | `966.0` | **`1307.5`** *(+35%)* | p99 `4.69` -> **`2.87 ms`** | `170.3` -> **`266.4`** *(+56%)* |
+| `GLX_VK_PRESENT_MODE=auto` (`--win-a-load 200`) | Win B (`si=0`) | `1688.0` | **`1709.1`** *(+1.3%)* | p99 `4.11` -> **`2.71 ms`** | `211.4` -> **`261.7`** *(+24%)* |
+
 ### Real-World Workload: Minecraft 1.12.2 (RLCraft 2.10 + OptiFine + Shaders, 1920x1080)
 - **Workload:** RLCraft 2.10 (209 mods, Forge `14.23.5.2860`, OptiFine HD U G5 + shaders), same-location village camera rotation.
 - **Shim Hot-Path Overhead (`GLX_VK_PROFILE=1`):** **`0.42–0.55 ms/frame`** (`gl_sig=0.05 ms`, `fence=0.00 ms`, `acq=0.00 ms`, `sub=0.04 ms`, `pres=0.32 ms`, `gl_wait=0.02 ms`); `240.0 FPS` (`dt=4.17 ms`, `swap=0.23 ms`) in menu.
@@ -165,6 +200,16 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
 | Mesa Zink (`26.3.2`) | `71 / 48 fps` | `15.3 ms` | `84% / 69.1 W` | `2.0–3.4 GB` | Tighter 1% low / smoother camera feel |
 
 **Engineering Takeaway:** Moving presentation from GLX to explicit-sync Vulkan WSI reduces presentation overhead to `~0.45 ms/frame` while avoiding Zink's `>1 GB` VRAM overhead. The remaining `~28 ms` micro-spikes (`34` vs. `48` min FPS) are isolated to legacy OpenGL 2.1/3.x frontend synchronization inside `libnvidia-glcore` rather than WSI presentation.
+
+---
+
+## Troubleshooting
+
+- **Check driver interop first:** Run `./probe` under your NVIDIA PRIME offload environment to verify `GL_EXT_memory_object_fd`, `GL_EXT_semaphore_fd`, Vulkan external-FD extensions, and matching GL/Vulkan device UUIDs.
+- **Filter multi-process launchers:** Set `GLX_VK_ONLY_COMM=<process>` (e.g., `GLX_VK_ONLY_COMM=java`) so Electron/browser/shell parent launchers stay in silent pass-through while only the target OpenGL process is shimmed.
+- **A/B compare against native GLX:** Set `GLX_VK_DISABLE=1` to bypass Vulkan and pbuffer initialization completely without changing your launcher command.
+- **Capture diagnostics & timings:** Set `GLX_VK_DEBUG=1 GLX_VK_LOG=/tmp/glx-vk.log` to record lifecycle, resize, and native-fallback events atomically (add `GLX_VK_PROFILE=1` for 2-second per-stage swap timing summaries).
+- **Direct State Access (DSA) apps:** OpenGL 4.5+ DSA FBO entrypoints (`glBlitNamedFramebuffer`, `glClearNamedFramebuffer*`) are not yet hooked; standard `glBindFramebuffer` + `glBlitFramebuffer` paths are covered.
 
 ---
 
