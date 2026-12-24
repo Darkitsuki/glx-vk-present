@@ -18,8 +18,11 @@ probe: probe.c
 libglx_vk_present.so: glx_vk_present.c
 	$(CC) $(CFLAGS) -shared $(SHIM_CFLAGS) $< -o $@ $(SHIM_LIBS)
 
+libglx_vk_present_fi.so: glx_vk_present.c
+	$(CC) $(CFLAGS) -DGLX_VK_ENABLE_FAULT_INJECT -shared $(SHIM_CFLAGS) $< -o $@ $(SHIM_LIBS)
+
 test_glx: test_glx.c
 	$(CC) $(CFLAGS) $(GL_X11_CFLAGS) $< -o $@ $(GL_X11_LIBS)
 
 clean:
-	rm -f probe libglx_vk_present.so test_glx
+	rm -f probe libglx_vk_present.so libglx_vk_present_fi.so test_glx

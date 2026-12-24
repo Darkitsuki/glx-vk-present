@@ -191,8 +191,11 @@ int main(int argc, char **argv) {
     double max_seconds = 3.0;
     int width = 800;
     int height = 600;
+    int fault_frames = 25;
     bool test_stage2 = false;
     bool test_dlsym = false;
+    bool test_fault = false;
+    bool test_fault_handoff = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
@@ -201,10 +204,17 @@ int main(int argc, char **argv) {
             width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            fault_frames = atoi(argv[++i]);
+            if (fault_frames < 1) fault_frames = 1;
         } else if (strcmp(argv[i], "--test-stage2") == 0) {
             test_stage2 = true;
         } else if (strcmp(argv[i], "--test-dlsym") == 0) {
             test_dlsym = true;
+        } else if (strcmp(argv[i], "--test-fault") == 0) {
+            test_fault = true;
+        } else if (strcmp(argv[i], "--test-fault-handoff") == 0) {
+            test_fault_handoff = true;
         }
     }
 
@@ -274,6 +284,135 @@ int main(int argc, char **argv) {
         XFreeColormap(dpy, cmap);
         XCloseDisplay(dpy);
         return 1;
+    }
+
+    if (test_fault || test_fault_handoff) {
+        unsigned long fi_errors = 0;
+        unsigned long fi_frames = 0;
+
+        if (!glXMakeCurrent(dpy, win, ctx)) {
+            fprintf(stderr, "test_glx[fault]: ERROR initial glXMakeCurrent failed\n");
+            glXDestroyContext(dpy, ctx);
+            XDestroyWindow(dpy, win);
+            XFreeColormap(dpy, cmap);
+            XCloseDisplay(dpy);
+            return 1;
+        }
+
+        GLXDrawable cur_d = glXGetCurrentDrawable();
+        GLint dfb = -1, rfb = -1;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+        if (cur_d != win || dfb != 0 || rfb != 0) {
+            fprintf(stderr, "test_glx[fault]: ERROR post-MakeCurrent state mismatch draw=0x%lx (expected 0x%lx) dfb=%d rfb=%d\n",
+                    (unsigned long)cur_d, (unsigned long)win, dfb, rfb);
+            fi_errors++;
+        }
+
+        if (test_fault) {
+            for (int f = 0; f < fault_frames; f++) {
+                draw_triangle((float)(f * 15.0), width, height);
+                GLenum ge = glGetError();
+                if (ge != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[fault]: frame %d pre-swap GL error 0x%x\n", f, ge);
+                    fi_errors++;
+                }
+                glXSwapBuffers(dpy, win);
+                fi_frames++;
+
+                cur_d = glXGetCurrentDrawable();
+                dfb = -1;
+                rfb = -1;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                if (cur_d != win || dfb != 0 || rfb != 0) {
+                    fprintf(stderr, "test_glx[fault]: ERROR frame %d state mismatch draw=0x%lx (expected 0x%lx) dfb=%d rfb=%d\n",
+                            f, (unsigned long)cur_d, (unsigned long)win, dfb, rfb);
+                    fi_errors++;
+                }
+                ge = glGetError();
+                if (ge != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[fault]: frame %d post-swap GL error 0x%x\n", f, ge);
+                    fi_errors++;
+                }
+            }
+            printf("test_glx[fault]: frames=%lu gl_errors=%lu\n", fi_frames, fi_errors);
+        } else {
+            GLXContext ctx2 = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+            if (!ctx2) {
+                fprintf(stderr, "test_glx[fault-handoff]: ERROR glXCreateNewContext(ctx2) failed\n");
+                fi_errors++;
+            } else {
+                /* Phase 1: ctx1 renders 4 frames */
+                for (int f = 0; f < 4; f++) {
+                    draw_triangle((float)(f * 20.0), width, height);
+                    glXSwapBuffers(dpy, win);
+                    fi_frames++;
+                    GLenum ge = glGetError();
+                    if (ge != GL_NO_ERROR) {
+                        fprintf(stderr, "test_glx[fault-handoff]: ctx1-p1 frame %d GL error 0x%x\n", f, ge);
+                        fi_errors++;
+                    }
+                }
+
+                /* Phase 2: switch to ctx2 (triggers handoff_ring_refresh fault -> native fallback) */
+                if (!glXMakeCurrent(dpy, win, ctx2)) {
+                    fprintf(stderr, "test_glx[fault-handoff]: ERROR glXMakeCurrent(ctx2) failed\n");
+                    fi_errors++;
+                } else {
+                    for (int f = 0; f < 10; f++) {
+                        draw_triangle((float)(f * 20.0), width, height);
+                        glXSwapBuffers(dpy, win);
+                        fi_frames++;
+                        cur_d = glXGetCurrentDrawable();
+                        dfb = -1;
+                        rfb = -1;
+                        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                        GLenum ge = glGetError();
+                        if (cur_d != win || dfb != 0 || rfb != 0 || ge != GL_NO_ERROR) {
+                            fprintf(stderr, "test_glx[fault-handoff]: ERROR ctx2 frame %d draw=0x%lx dfb=%d rfb=%d ge=0x%x\n",
+                                    f, (unsigned long)cur_d, dfb, rfb, ge);
+                            fi_errors++;
+                        }
+                    }
+                }
+
+                /* Phase 3: switch back to ctx1 (must detach stale interop FBO and run natively) */
+                if (!glXMakeCurrent(dpy, win, ctx)) {
+                    fprintf(stderr, "test_glx[fault-handoff]: ERROR glXMakeCurrent(ctx1 rebind) failed\n");
+                    fi_errors++;
+                } else {
+                    for (int f = 0; f < 10; f++) {
+                        draw_triangle((float)(f * 20.0), width, height);
+                        glXSwapBuffers(dpy, win);
+                        fi_frames++;
+                        cur_d = glXGetCurrentDrawable();
+                        dfb = -1;
+                        rfb = -1;
+                        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+                        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                        GLenum ge = glGetError();
+                        if (cur_d != win || dfb != 0 || rfb != 0 || ge != GL_NO_ERROR) {
+                            fprintf(stderr, "test_glx[fault-handoff]: ERROR ctx1-p3 frame %d draw=0x%lx dfb=%d rfb=%d ge=0x%x\n",
+                                    f, (unsigned long)cur_d, dfb, rfb, ge);
+                            fi_errors++;
+                        }
+                    }
+                }
+
+                glXMakeCurrent(dpy, None, NULL);
+                glXDestroyContext(dpy, ctx2);
+            }
+            printf("test_glx[fault-handoff]: frames=%lu gl_errors=%lu\n", fi_frames, fi_errors);
+        }
+
+        glXMakeCurrent(dpy, None, NULL);
+        glXDestroyContext(dpy, ctx);
+        XDestroyWindow(dpy, win);
+        XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+        return (fi_errors == 0 && fi_frames > 0) ? 0 : 1;
     }
 
     if (test_dlsym) {
