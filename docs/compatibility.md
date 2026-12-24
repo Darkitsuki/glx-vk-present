@@ -4,6 +4,24 @@ This document tracks verified testbeds, status classifications, and open `v0.2.0
 
 ## Standardized Test Checklist
 
+### 1-Command Automated Collector (Recommended)
+
+After building cleanly (`make clean all CFLAGS="-Wall -Wextra -Werror -O2"`), run the portable A-05 collector to execute the full suite and emit a ready-to-paste 12-metric Markdown report:
+
+```bash
+# Auto-detect NVIDIA PRIME vs. native single-GPU desktop
+./scripts/compat-check.sh
+
+# Include Khronos Validation + SyncVal on --test-concurrent-stress (if installed)
+./scripts/compat-check.sh --with-syncval
+
+# Explicit rendering path or custom duration
+./scripts/compat-check.sh --mode native
+./scripts/compat-check.sh --mode prime --seconds 3
+```
+
+### Manual Step-by-Step Commands
+
 Build cleanly (`make clean all CFLAGS="-Wall -Wextra -Werror -O2"`), then run:
 
 ```bash
@@ -42,7 +60,26 @@ Every compatibility entry and contributor report MUST use one of these 4 status 
 
 | OS / Compositor | GPU / Rendering Path | Driver | Shim Version / Commit | Status | Notes |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| Arch Linux, Hyprland + XWayland | Intel iGPU + NVIDIA GeForce RTX 3050 Ti Laptop GPU 4 GB (`NVIDIA PRIME`, 144 Hz display) | `nvidia-open-dkms 620.85.02` | `v0.1.1` / `fa9c4e8` | **`PASS`** | Baseline suites, 10/10 fault-injection suites, `--test-gl-error-preserve`, `--test-multi-window` (`144.0 FPS` `FIFO`; `p99 2.71–2.87 ms` in `auto` under load), `--test-stress` (`fd_delta=0`), `--test-concurrent-stress` (`fd_delta=0`, `errors=0`), and Khronos Validation + SyncVal `1.4.370.0-1` (10 scenarios, `30,614` frames, `0` `VUID-*`/`SYNC-*`/warnings, `0` unexpected fallbacks). Real-world Minecraft 1.12.2 RLCraft 2.10 measured `0.42–0.55 ms/frame` shim swap overhead. |
+| Arch Linux (`7.3.9-arch1-1`), Hyprland `0.57.2` + XWayland | Intel iGPU + NVIDIA GeForce RTX 3050 Ti Laptop GPU 4 GB (`NVIDIA PRIME`, 144 Hz display) | `nvidia-open-dkms 620.85.02` | `v0.1.1` / `fa9c4e8` / `d44d364` | **`PASS`** | Verified via `./scripts/compat-check.sh --with-syncval` (`PASS`, `fd_delta=0`, `0` unexpected fallbacks; `auto` `p50=0.158ms`/`p95=1.287ms`/`p99=2.128ms`, `fifo` `p50=6.949ms`/`p95=7.634ms`/`p99=8.107ms` at `144.1 FPS`), 10/10 fault-injection suites, and Khronos Validation + SyncVal `1.4.370.0-1` (10 scenarios, `30,614` frames, `0` `VUID-*`/`SYNC-*`/warnings). Real-world Minecraft 1.12.2 RLCraft 2.10 measured `0.42–0.55 ms/frame` shim swap overhead. |
+
+### Verified 12-Metric Baseline (Arch Linux / Hyprland)
+
+Measured via `./scripts/compat-check.sh --with-syncval` at commit `d44d364`:
+
+| # | Metric | Measured Result |
+| :-: | :--- | :--- |
+| 1 | **GPU / Driver** | NVIDIA GeForce RTX 3050 Ti Laptop GPU, NVIDIA 620.85.02 |
+| 2 | **OS / Kernel** | Arch Linux, `7.3.9-arch1-1` |
+| 3 | **Desktop Environment** | Hyprland 0.57.2 (wayland + XWayland) |
+| 4 | **Rendering path** | `NVIDIA PRIME` |
+| 5 | **GLX initialization** | PASS |
+| 6 | **Vulkan external memory** | PASS |
+| 7 | **External semaphore** | PASS |
+| 8 | **Swapchain lifecycle** | PASS (5/5 suites: baseline, stage2, dlsym, gl-error-preserve, stress `fd_delta=0`) |
+| 9 | **SyncVal** | `api 1.4.370` (`--test-concurrent-stress`): `exit=0`, `VUID=0`, `SYNC=0`, `warnings=0`, `fd_delta=0` |
+| 10 | **Stress test** | `exit=0`, `frames=1090`, `ctx_created=127`, `ctx_reuses=41`, `surf_created=55`, `interleavings=21`, `fd_delta=0`, `errors=0` |
+| 11 | **Fallback** | `expected=14` (`ctx_full=2`, `surf_full=2`, `multi_ctx=2`, `first_bind_race=8`), `unexpected=0` |
+| 12 | **Benchmark** | `auto`: WinA(si=1) `p50=0.158ms` / `p95=1.287ms` / `p99=2.128ms` (`2856.2 FPS`), WinB(si=0) `p50=0.157ms` / `p95=1.288ms` / `p99=2.226ms` (`2748.3 FPS`); `fifo`: WinA(si=1) `p50=6.949ms` / `p95=7.634ms` / `p99=8.107ms` (`144.1 FPS`), WinB(si=0) `p50=6.941ms` / `p95=7.575ms` / `p99=8.195ms` (`144.1 FPS`) |
 
 ## Target Matrix for `v0.2.0` (A-05 Open Coverage)
 

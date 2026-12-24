@@ -50,7 +50,7 @@ jobs:
 
       - name: Run shellcheck
         run: |
-          shellcheck run-with-shim.sh
+          shellcheck run-with-shim.sh scripts/compat-check.sh
 
       - name: Run cppcheck
         run: |
