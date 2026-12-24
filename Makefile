@@ -1,0 +1,25 @@
+CC      := gcc
+CFLAGS  := -Wall -Wextra -O2
+
+GL_X11_VK_CFLAGS := $(shell pkg-config --cflags gl x11 vulkan)
+GL_X11_VK_LIBS   := $(shell pkg-config --libs gl x11 vulkan)
+GL_X11_CFLAGS    := $(shell pkg-config --cflags gl x11)
+GL_X11_LIBS      := $(shell pkg-config --libs gl x11) -lm
+SHIM_CFLAGS      := $(shell pkg-config --cflags x11 vulkan) -fPIC
+SHIM_LIBS        := $(shell pkg-config --libs x11 vulkan) -ldl -lpthread
+
+.PHONY: all clean
+
+all: probe libglx_vk_present.so test_glx
+
+probe: probe.c
+	$(CC) $(CFLAGS) $(GL_X11_VK_CFLAGS) $< -o $@ $(GL_X11_VK_LIBS)
+
+libglx_vk_present.so: glx_vk_present.c
+	$(CC) $(CFLAGS) -shared $(SHIM_CFLAGS) $< -o $@ $(SHIM_LIBS)
+
+test_glx: test_glx.c
+	$(CC) $(CFLAGS) $(GL_X11_CFLAGS) $< -o $@ $(GL_X11_LIBS)
+
+clean:
+	rm -f probe libglx_vk_present.so test_glx

@@ -1,0 +1,6 @@
+*.o
+*.so
+probe
+test_glx
+*.log
+*.csv
