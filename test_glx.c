@@ -185,6 +185,255 @@ static void *stage2_worker_thread(void *arg) {
     return NULL;
 }
 
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static double percentile_sorted(const double *sorted, size_t n, double p) {
+    if (n == 0) return 0.0;
+    size_t idx = (size_t)ceil(p * (double)n);
+    if (idx > 0) idx--;
+    if (idx >= n) idx = n - 1;
+    return sorted[idx];
+}
+
+typedef struct {
+    pthread_barrier_t start_barrier;
+    bool ok[2];
+} MultiWinShared;
+
+typedef struct {
+    int idx;
+    const char *label;
+    int swap_interval;
+    int load_iters;
+    int width;
+    int height;
+    double duration_sec;
+    MultiWinShared *shared;
+
+    bool init_ok;
+    unsigned long frames;
+    size_t measured_frames;
+    double measured_elapsed;
+    double avg_fps;
+    double p50_ms;
+    double p95_ms;
+    double p99_ms;
+    double max_ms;
+    double low1_fps;
+    unsigned long gl_errors;
+} MultiWinArgs;
+
+static void *multi_window_worker(void *arg) {
+    MultiWinArgs *mw = (MultiWinArgs *)arg;
+    Display *dpy = XOpenDisplay(NULL);
+    Colormap cmap = 0;
+    Window win = None;
+    GLXContext ctx = NULL;
+    bool has_cmap = false;
+
+    if (!dpy) {
+        fprintf(stderr, "test_glx[multi-window] %s: XOpenDisplay failed\n", mw->label);
+        goto barrier_sync;
+    }
+
+    int screen = DefaultScreen(dpy);
+    static const int fb_attribs[] = {
+        GLX_X_RENDERABLE, True,
+        GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT | GLX_PBUFFER_BIT,
+        GLX_RENDER_TYPE, GLX_RGBA_BIT,
+        GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
+        GLX_RED_SIZE, 8,
+        GLX_GREEN_SIZE, 8,
+        GLX_BLUE_SIZE, 8,
+        GLX_ALPHA_SIZE, 8,
+        GLX_DEPTH_SIZE, 24,
+        GLX_STENCIL_SIZE, 8,
+        GLX_DOUBLEBUFFER, True,
+        None
+    };
+
+    int fb_count = 0;
+    GLXFBConfig *fbcs = glXChooseFBConfig(dpy, screen, fb_attribs, &fb_count);
+    if (!fbcs || fb_count == 0) {
+        fprintf(stderr, "test_glx[multi-window] %s: glXChooseFBConfig failed\n", mw->label);
+        goto barrier_sync;
+    }
+    GLXFBConfig fbc = fbcs[0];
+    XFree(fbcs);
+
+    XVisualInfo *vi = glXGetVisualFromFBConfig(dpy, fbc);
+    if (!vi) {
+        fprintf(stderr, "test_glx[multi-window] %s: glXGetVisualFromFBConfig failed\n", mw->label);
+        goto barrier_sync;
+    }
+
+    cmap = XCreateColormap(dpy, RootWindow(dpy, screen), vi->visual, AllocNone);
+    has_cmap = true;
+    XSetWindowAttributes swa;
+    memset(&swa, 0, sizeof(swa));
+    swa.colormap = cmap;
+    swa.event_mask = StructureNotifyMask;
+
+    win = XCreateWindow(
+        dpy, RootWindow(dpy, screen),
+        0, 0, (unsigned int)mw->width, (unsigned int)mw->height, 0,
+        vi->depth, InputOutput, vi->visual,
+        CWColormap | CWEventMask, &swa
+    );
+    XFree(vi);
+
+    char title[64];
+    snprintf(title, sizeof(title), "test_glx (%s si=%d)", mw->label, mw->swap_interval);
+    XStoreName(dpy, win, title);
+    XMapWindow(dpy, win);
+    XSync(dpy, False);
+
+    ctx = glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, NULL, True);
+    if (!ctx) {
+        fprintf(stderr, "test_glx[multi-window] %s: glXCreateNewContext failed\n", mw->label);
+        goto barrier_sync;
+    }
+
+    if (!glXMakeCurrent(dpy, win, ctx)) {
+        fprintf(stderr, "test_glx[multi-window] %s: glXMakeCurrent failed\n", mw->label);
+        goto barrier_sync;
+    }
+
+    typedef void (*PFN_SwapIntervalEXT)(Display *, GLXDrawable, int);
+    typedef int (*PFN_SwapIntervalMESA)(unsigned int);
+    typedef int (*PFN_SwapIntervalSGI)(int);
+    PFN_SwapIntervalEXT p_si_ext =
+        (PFN_SwapIntervalEXT)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalEXT");
+    PFN_SwapIntervalMESA p_si_mesa =
+        (PFN_SwapIntervalMESA)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalMESA");
+    PFN_SwapIntervalSGI p_si_sgi =
+        (PFN_SwapIntervalSGI)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalSGI");
+
+    if (p_si_ext) {
+        p_si_ext(dpy, win, mw->swap_interval);
+    } else if (p_si_mesa) {
+        p_si_mesa((unsigned int)(mw->swap_interval > 0 ? mw->swap_interval : 0));
+    } else if (p_si_sgi && mw->swap_interval > 0) {
+        p_si_sgi(mw->swap_interval);
+    }
+
+    GLenum ge;
+    while ((ge = glGetError()) != GL_NO_ERROR) {
+        fprintf(stderr, "test_glx[multi-window] %s: init GL error 0x%x\n", mw->label, ge);
+        mw->gl_errors++;
+    }
+
+    mw->init_ok = true;
+
+barrier_sync:
+    mw->shared->ok[mw->idx] = mw->init_ok;
+    pthread_barrier_wait(&mw->shared->start_barrier);
+
+    if (mw->shared->ok[0] && mw->shared->ok[1]) {
+        size_t cap = 4096;
+        size_t count = 0;
+        double *samples = (double *)malloc(cap * sizeof(double));
+        if (!samples) {
+            fprintf(stderr, "test_glx[multi-window] %s: OOM allocating samples\n", mw->label);
+            mw->init_ok = false;
+        } else {
+            int cur_w = mw->width;
+            int cur_h = mw->height;
+            double t_loop_start = now_sec();
+            double t_warmup_end = t_loop_start;
+            double t_loop_end = t_loop_start;
+
+            while (now_sec() - t_loop_start < mw->duration_sec) {
+                while (XPending(dpy) > 0) {
+                    XEvent ev;
+                    XNextEvent(dpy, &ev);
+                    if (ev.type == ConfigureNotify &&
+                        ev.xconfigure.width > 0 && ev.xconfigure.height > 0) {
+                        cur_w = ev.xconfigure.width;
+                        cur_h = ev.xconfigure.height;
+                    }
+                }
+
+                double f0 = now_sec();
+                float angle = (float)((f0 - t_loop_start) * 90.0);
+                for (int k = 0; k < mw->load_iters; k++) {
+                    draw_triangle(angle + (float)k * 0.5f, cur_w, cur_h);
+                }
+                glXSwapBuffers(dpy, win);
+                double f1 = now_sec();
+
+                if (count == cap) {
+                    size_t new_cap = cap * 2;
+                    double *tmp = (double *)realloc(samples, new_cap * sizeof(double));
+                    if (!tmp) {
+                        fprintf(stderr, "test_glx[multi-window] %s: OOM growing samples\n", mw->label);
+                        break;
+                    }
+                    samples = tmp;
+                    cap = new_cap;
+                }
+                samples[count++] = (f1 - f0) * 1000.0;
+                mw->frames++;
+                if (count == 10) {
+                    t_warmup_end = f1;
+                }
+                t_loop_end = f1;
+            }
+
+            while ((ge = glGetError()) != GL_NO_ERROR) {
+                fprintf(stderr, "test_glx[multi-window] %s: post-loop GL error 0x%x\n", mw->label, ge);
+                mw->gl_errors++;
+            }
+
+            size_t start = (count > 20) ? 10 : 0;
+            size_t m = count - start;
+            double elapsed = (start > 0) ? (t_loop_end - t_warmup_end) : (t_loop_end - t_loop_start);
+            mw->measured_frames = m;
+            mw->measured_elapsed = elapsed;
+
+            if (m > 0) {
+                double *sorted = (double *)malloc(m * sizeof(double));
+                if (sorted) {
+                    memcpy(sorted, samples + start, m * sizeof(double));
+                    qsort(sorted, m, sizeof(double), cmp_double);
+
+                    mw->avg_fps = (elapsed > 0.0) ? ((double)m / elapsed) : 0.0;
+                    mw->p50_ms = percentile_sorted(sorted, m, 0.50);
+                    mw->p95_ms = percentile_sorted(sorted, m, 0.95);
+                    mw->p99_ms = percentile_sorted(sorted, m, 0.99);
+                    mw->max_ms = sorted[m - 1];
+
+                    size_t slow_n = m / 100;
+                    if (slow_n < 1) slow_n = 1;
+                    double slow_sum = 0.0;
+                    for (size_t i = m - slow_n; i < m; i++) {
+                        slow_sum += sorted[i];
+                    }
+                    double slow_mean = slow_sum / (double)slow_n;
+                    mw->low1_fps = (slow_mean > 0.0) ? (1000.0 / slow_mean) : 0.0;
+                    free(sorted);
+                }
+            }
+            free(samples);
+        }
+    }
+
+    if (dpy) {
+        if (ctx) {
+            glXMakeCurrent(dpy, None, NULL);
+            glXDestroyContext(dpy, ctx);
+        }
+        if (win != None) XDestroyWindow(dpy, win);
+        if (has_cmap) XFreeColormap(dpy, cmap);
+        XCloseDisplay(dpy);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     XInitThreads();
 
@@ -192,10 +441,12 @@ int main(int argc, char **argv) {
     int width = 800;
     int height = 600;
     int fault_frames = 25;
+    int win_a_load = 1;
     bool test_stage2 = false;
     bool test_dlsym = false;
     bool test_fault = false;
     bool test_fault_handoff = false;
+    bool test_multi_window = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
@@ -207,6 +458,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             fault_frames = atoi(argv[++i]);
             if (fault_frames < 1) fault_frames = 1;
+        } else if (strcmp(argv[i], "--win-a-load") == 0 && i + 1 < argc) {
+            win_a_load = atoi(argv[++i]);
+            if (win_a_load < 1) win_a_load = 1;
         } else if (strcmp(argv[i], "--test-stage2") == 0) {
             test_stage2 = true;
         } else if (strcmp(argv[i], "--test-dlsym") == 0) {
@@ -215,7 +469,75 @@ int main(int argc, char **argv) {
             test_fault = true;
         } else if (strcmp(argv[i], "--test-fault-handoff") == 0) {
             test_fault_handoff = true;
+        } else if (strcmp(argv[i], "--test-multi-window") == 0) {
+            test_multi_window = true;
         }
+    }
+
+    if (test_multi_window) {
+        double dur = (max_seconds > 0.0) ? max_seconds : 3.0;
+        MultiWinShared shared;
+        memset(&shared, 0, sizeof(shared));
+        if (pthread_barrier_init(&shared.start_barrier, NULL, 2) != 0) {
+            fprintf(stderr, "test_glx[multi-window]: pthread_barrier_init failed\n");
+            return 1;
+        }
+
+        MultiWinArgs wa;
+        MultiWinArgs wb;
+        memset(&wa, 0, sizeof(wa));
+        memset(&wb, 0, sizeof(wb));
+
+        wa.idx = 0;
+        wa.label = "WinA";
+        wa.swap_interval = 1;
+        wa.load_iters = win_a_load;
+        wa.width = width;
+        wa.height = height;
+        wa.duration_sec = dur;
+        wa.shared = &shared;
+
+        wb.idx = 1;
+        wb.label = "WinB";
+        wb.swap_interval = 0;
+        wb.load_iters = 1;
+        wb.width = width;
+        wb.height = height;
+        wb.duration_sec = dur;
+        wb.shared = &shared;
+
+        pthread_t th_a, th_b;
+        if (pthread_create(&th_a, NULL, multi_window_worker, &wa) != 0) {
+            fprintf(stderr, "test_glx[multi-window]: pthread_create(WinA) failed\n");
+            pthread_barrier_destroy(&shared.start_barrier);
+            return 1;
+        }
+        if (pthread_create(&th_b, NULL, multi_window_worker, &wb) != 0) {
+            fprintf(stderr, "test_glx[multi-window]: pthread_create(WinB) failed\n");
+            shared.ok[1] = false;
+            pthread_barrier_wait(&shared.start_barrier);
+            pthread_join(th_a, NULL);
+            pthread_barrier_destroy(&shared.start_barrier);
+            return 1;
+        }
+
+        pthread_join(th_a, NULL);
+        pthread_join(th_b, NULL);
+        pthread_barrier_destroy(&shared.start_barrier);
+
+        printf("test_glx[multi-window] WinA(si=%d,load=%d): frames=%lu measured=%zu elapsed=%.3fs avg_fps=%.1f p50=%.3fms p95=%.3fms p99=%.3fms max=%.3fms low1_fps=%.1f gl_errors=%lu\n",
+               wa.swap_interval, wa.load_iters, wa.frames, wa.measured_frames,
+               wa.measured_elapsed, wa.avg_fps, wa.p50_ms, wa.p95_ms, wa.p99_ms,
+               wa.max_ms, wa.low1_fps, wa.gl_errors);
+        printf("test_glx[multi-window] WinB(si=%d,load=%d): frames=%lu measured=%zu elapsed=%.3fs avg_fps=%.1f p50=%.3fms p95=%.3fms p99=%.3fms max=%.3fms low1_fps=%.1f gl_errors=%lu\n",
+               wb.swap_interval, wb.load_iters, wb.frames, wb.measured_frames,
+               wb.measured_elapsed, wb.avg_fps, wb.p50_ms, wb.p95_ms, wb.p99_ms,
+               wb.max_ms, wb.low1_fps, wb.gl_errors);
+
+        bool pass = wa.init_ok && wb.init_ok &&
+                    wa.gl_errors == 0 && wb.gl_errors == 0 &&
+                    wa.frames > 0 && wb.frames > 0;
+        return pass ? 0 : 1;
     }
 
     Display *dpy = XOpenDisplay(NULL);
