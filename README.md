@@ -56,10 +56,11 @@ App (GLX / LWJGL 2 / dlopen("libGL.so.1") + dlsym)
 | `src/gl_interop.c` | Thread-safe GL extension resolution, external memory/semaphore import, native GL state restoration, and exported GL FBO/buffer hooks |
 | `src/glx_hooks.c` | `dlsym` interposition, `glXGetProcAddress*`, GLX lifecycle/swap hooks, and native GLX fallback orchestration |
 | `probe.c` | Standalone GL/Vulkan external-memory & semaphore extension + device UUID probe |
-| `test_glx.c` | Automated harness (baseline, Stage 2, `dlsym`/GLX 1.3, fault-injection, and multi-window contention modes) |
+| `test_glx.c` | Automated harness (baseline, Stage 2, `dlsym`/GLX 1.3, fault-injection, multi-window contention, and concurrent lifecycle stress modes) |
+| `test_tsan_registry.c` | Host-only CPU ThreadSanitizer (`make test-tsan`) harness exercising registry and lifecycle concurrency without an X server or GPU driver |
 | `run-with-shim.sh` | Portable NVIDIA PRIME offload + `LD_PRELOAD` launcher wrapper |
-| `Makefile` | Builds `probe`, `libglx_vk_present.so`, `test_glx`, and compile-gated `libglx_vk_present_fi.so` |
-| `.github/workflows/ci.yml` | GPU-free CI (`-Werror` builds, zero-fault production symbol check, `shellcheck`, `cppcheck`, portability check) |
+| `Makefile` | Builds `probe`, `libglx_vk_present.so`, `test_glx`, compile-gated `libglx_vk_present_fi.so`, and `test-tsan` |
+| `.github/workflows/ci.yml` | GPU-free CI (`-Werror` builds, zero-fault production symbol check, `make test-tsan`, `shellcheck`, `cppcheck`, portability check) |
 
 ---
 
@@ -149,6 +150,13 @@ GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-cross-thread-destroy
 
 # Transactional rollback on failed switch/unbind while destroy_pending + FD leak check
 GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-cross-thread-destroy-failed-unbind
+
+# P1 concurrent lifecycle stress (>32 contexts, >16 surfaces, glXDestroyWindow mid-swap,
+# multi-context same-window P1-B guard, 4-thread interleaving + 10s watchdog, FD leak check)
+GLX_VK_DEBUG=1 GLX_VK_ONLY_COMM=test_glx ./run-with-shim.sh ./test_glx --test-concurrent-stress
+
+# Host-only ThreadSanitizer (TSan) registry & lifecycle stress (no X server / GPU required)
+make test-tsan
 ```
 
 ### Fault-Injection Tests
@@ -159,7 +167,7 @@ Build the compile-gated fault-injection library (`-DGLX_VK_ENABLE_FAULT_INJECT`)
 make libglx_vk_present_fi.so
 ```
 
-`test_glx` supports `--test-fault`, `--test-fault-handoff` (two-context handoff), and `--frames N` (default `25`), controlled by `GLX_VK_FAULT_POINT` (`acquire_out_of_date_zero_geom`, `acquire_double_out_of_date`, `acquire_surface_lost`, `queue_submit_fail`, `sync_interop_makecurrent`, `handoff_ring_refresh`, `recreate_create_sc_fail`, `recreate_sync_interop_fail`, `present_surface_lost`, `sync_interop_swap`), `GLX_VK_FAULT_AT` (1-indexed hit count, default `1`), and `GLX_VK_FAULT_COUNT` (consecutive triggers, `-1` for persistent, default `1`):
+`test_glx` supports `--test-fault`, `--test-fault-handoff` (two-context handoff), `--test-concurrent-stress-fi` (P1-A `shim_disabled` failed-`MakeCurrent` detach), and `--frames N` (default `25`), controlled by `GLX_VK_FAULT_POINT` (`acquire_out_of_date_zero_geom`, `acquire_double_out_of_date`, `acquire_surface_lost`, `queue_submit_fail`, `sync_interop_makecurrent`, `handoff_ring_refresh`, `recreate_create_sc_fail`, `recreate_sync_interop_fail`, `present_surface_lost`, `sync_interop_swap`), `GLX_VK_FAULT_AT` (1-indexed hit count, default `1`), and `GLX_VK_FAULT_COUNT` (consecutive triggers, `-1` for persistent, default `1`):
 
 ```bash
 # Single-context vkQueueSubmit failure -> clean fallback to native GLX
@@ -179,7 +187,7 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
 
 ### Runtime Validation (`VK_LAYER_KHRONOS_validation` + SyncVal) & Compatibility
 
-Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 9 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, multi-window `auto`/`fifo`, `--test-stress`, `--test-cross-thread-destroy`, and `--test-cross-thread-destroy-failed-unbind`): **30,043 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 fallbacks**. See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
+Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 10 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, multi-window `auto`/`fifo`, `--test-stress`, `--test-cross-thread-destroy`, `--test-cross-thread-destroy-failed-unbind`, and `--test-concurrent-stress`): **30,614 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 unexpected fallbacks**, alongside headless `make test-tsan` (0 data races, 0 suppressions). See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
 
 For verified hardware/compositor configurations, open `v0.2.0` test targets (A-05), and the contributor test checklist, see [docs/compatibility.md](docs/compatibility.md).
 
