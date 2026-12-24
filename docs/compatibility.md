@@ -15,10 +15,16 @@ After building cleanly (`make clean all CFLAGS="-Wall -Wextra -Werror -O2"`), ru
 # Include Khronos Validation + SyncVal on --test-concurrent-stress (if installed)
 ./scripts/compat-check.sh --with-syncval
 
+# Write the Markdown report directly to a file
+./scripts/compat-check.sh --with-syncval --output report.md
+
 # Explicit rendering path or custom duration
 ./scripts/compat-check.sh --mode native
 ./scripts/compat-check.sh --mode prime --seconds 3
 ```
+
+- **SyncVal status semantics:** When `--with-syncval` is passed and `VK_LAYER_KHRONOS_validation` is not installed, Overall Status degrades to `PARTIAL` (never `PASS`). Omitting `--with-syncval` leaves SyncVal as `Not run` and remains eligible for `PASS`.
+- **Privacy:** Hostname and email are not collected; home-directory paths and GPU UUIDs are automatically redacted from emitted reports.
 
 ### Manual Step-by-Step Commands
 
@@ -64,7 +70,10 @@ Every compatibility entry and contributor report MUST use one of these 4 status 
 
 ### Verified 12-Metric Baseline (Arch Linux / Hyprland)
 
-Measured via `./scripts/compat-check.sh --with-syncval` at commit `d44d364`:
+Measured via `./scripts/compat-check.sh --with-syncval`:
+- **Tested shim revision:** `d44d364`
+- **Collector revision:** `1d52d2f`
+- **Documentation revision:** `1d52d2f`
 
 | # | Metric | Measured Result |
 | :-: | :--- | :--- |

@@ -10,15 +10,17 @@ TEST_BIN="${REPO_ROOT}/test_glx"
 MODE="auto"
 WITH_SYNCVAL=0
 SECONDS_ARG=2
+OUTPUT_FILE=""
 
 usage() {
     cat <<'EOF'
-Usage: compat-check.sh [--mode auto|prime|native] [--with-syncval] [--seconds N]
+Usage: compat-check.sh [--mode auto|prime|native] [--with-syncval] [--seconds N] [-o|--output <path>]
 
 Options:
   --mode auto|prime|native   GPU rendering path (default: auto)
   --with-syncval             Run --test-concurrent-stress under VK_LAYER_KHRONOS_validation + SyncVal
   --seconds N                Duration in seconds for timed lifecycle/benchmark runs (default: 2)
+  -o, --output <path>        Write Markdown report to <path> instead of stdout
   -h, --help                 Show this help message
 EOF
 }
@@ -43,6 +45,14 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             SECONDS_ARG="$2"
+            shift 2
+            ;;
+        -o|--output)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: $1 requires a file path" >&2
+                exit 2
+            fi
+            OUTPUT_FILE="$2"
             shift 2
             ;;
         -h|--help)
@@ -222,6 +232,236 @@ find_validation_manifest() {
     return 1
 }
 
+git_path_rev() {
+    local target="$1"
+    local rev=""
+    local dirty=""
+    rev="$(git -C "${REPO_ROOT}" log -1 --format=%h -- "${target}" 2>/dev/null || true)"
+    if [[ -z "${rev}" ]]; then
+        rev="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
+    fi
+    dirty="$(git -C "${REPO_ROOT}" status --porcelain -- "${target}" 2>/dev/null || true)"
+    if [[ -n "${dirty}" ]]; then
+        rev="${rev}-dirty"
+    fi
+    printf '%s' "${rev}"
+}
+
+detect_nvidia_pkg() {
+    local pkg=""
+    local out=""
+    if command -v pacman >/dev/null 2>&1; then
+        for pkg in nvidia-open-dkms nvidia-dkms nvidia-open nvidia nvidia-lts; do
+            if out="$(pacman -Q "${pkg}" 2>/dev/null)"; then
+                printf '%s' "${out}"
+                return 0
+            fi
+        done
+    elif command -v dpkg-query >/dev/null 2>&1; then
+        out="$(dpkg-query -W -f='${Package} ${Version}\n' 'nvidia-driver-*' 2>/dev/null | awk 'NF == 2 { print; exit }' || true)"
+        if [[ -n "${out}" ]]; then
+            printf '%s' "${out}"
+            return 0
+        fi
+    elif command -v rpm >/dev/null 2>&1; then
+        for pkg in akmod-nvidia kmod-nvidia xorg-x11-drv-nvidia; do
+            if out="$(rpm -q "${pkg}" 2>/dev/null)"; then
+                printf '%s' "${out}"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+detect_gpu_driver_from_probe() {
+    local probe_log="$1"
+    local vk_gpu=""
+    local gl_vendor=""
+    local gl_ren=""
+    local gl_ver=""
+    local selected_gpu=""
+    local drv_ver=""
+    local nv_pkg=""
+    local vk_drv=""
+    local result=""
+
+    if [[ -r "${probe_log}" && -s "${probe_log}" ]]; then
+        vk_gpu="$(awk -F': ' '/^Selected Vulkan GPU:/{ print $2; exit }' "${probe_log}" || true)"
+        gl_vendor="$(awk -F': ' '/^GL_VENDOR:/{ print $2; exit }' "${probe_log}" || true)"
+        gl_ren="$(awk -F': ' '/^GL_RENDERER:/{ print $2; exit }' "${probe_log}" || true)"
+        gl_ver="$(awk -F': ' '/^GL_VERSION:/{ print $2; exit }' "${probe_log}" || true)"
+    fi
+
+    if [[ -n "${vk_gpu}" ]]; then
+        selected_gpu="${vk_gpu}"
+    elif [[ -n "${gl_ren}" ]]; then
+        selected_gpu="${gl_ren}"
+    elif command -v nvidia-smi >/dev/null 2>&1; then
+        local first_nv=""
+        first_nv="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)"
+        if [[ -n "${first_nv}" ]]; then
+            selected_gpu="${first_nv}"
+        fi
+    fi
+
+    if [[ -z "${selected_gpu}" ]]; then
+        printf 'Unknown'
+        return 0
+    fi
+
+    local combined_hint="${selected_gpu} ${gl_vendor} ${gl_ver}"
+    if [[ "${combined_hint,,}" == *nvidia* ]]; then
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            local smi_out=""
+            smi_out="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || true)"
+            if [[ -n "${smi_out}" ]]; then
+                drv_ver="$(printf '%s\n' "${smi_out}" | awk -F',' -v target="${selected_gpu}" '
+                    BEGIN { tl = tolower(target) }
+                    {
+                        n = $1; v = $2
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", n)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                        if (first_v == "") first_v = v
+                        nl = tolower(n)
+                        if (nl == tl || index(tl, nl) > 0 || index(nl, tl) > 0) {
+                            matched_v = v
+                            exit
+                        }
+                    }
+                    END {
+                        if (matched_v != "") print matched_v
+                        else if (first_v != "") print first_v
+                    }')"
+            fi
+        fi
+        if [[ -z "${drv_ver}" && -n "${gl_ver}" ]]; then
+            drv_ver="$(printf '%s\n' "${gl_ver}" | awk '{ for (i = 1; i < NF; i++) if (tolower($i) == "nvidia") { print $(i+1); exit } }' || true)"
+        fi
+        nv_pkg="$(detect_nvidia_pkg 2>/dev/null || true)"
+        selected_gpu="$(printf '%s' "${selected_gpu}" | sanitize_line)"
+        drv_ver="$(printf '%s' "${drv_ver}" | sanitize_line)"
+        nv_pkg="$(printf '%s' "${nv_pkg}" | sanitize_line)"
+
+        if [[ -n "${drv_ver}" && -n "${nv_pkg}" ]]; then
+            result="${selected_gpu}, NVIDIA ${drv_ver} (\`${nv_pkg}\`)"
+        elif [[ -n "${drv_ver}" ]]; then
+            result="${selected_gpu}, NVIDIA ${drv_ver}"
+        elif [[ -n "${nv_pkg}" ]]; then
+            result="${selected_gpu} (\`${nv_pkg}\`)"
+        elif [[ -n "${gl_ver}" ]]; then
+            result="$(printf '%s (%s)' "${selected_gpu}" "${gl_ver}" | sanitize_line)"
+        else
+            result="${selected_gpu}"
+        fi
+    else
+        if command -v vulkaninfo >/dev/null 2>&1; then
+            vk_drv="$(vulkaninfo --summary 2>/dev/null | awk -v target="${selected_gpu}" '
+                BEGIN { tl = tolower(target); in_dev = 0 }
+                /deviceName[[:space:]]*=/ {
+                    line = tolower($0)
+                    in_dev = (index(line, tl) > 0)
+                }
+                in_dev && /driverName[[:space:]]*=/ {
+                    sub(/^.*=[[:space:]]*/, "", $0)
+                    dname = $0
+                }
+                in_dev && /driverInfo[[:space:]]*=/ {
+                    sub(/^.*=[[:space:]]*/, "", $0)
+                    dinfo = $0
+                }
+                END {
+                    if (dname != "" && dinfo != "") printf "%s (%s)", dname, dinfo
+                    else if (dname != "") print dname
+                    else if (dinfo != "") print dinfo
+                }' || true)"
+        fi
+        selected_gpu="$(printf '%s' "${selected_gpu}" | sanitize_line)"
+        gl_ver="$(printf '%s' "${gl_ver}" | sanitize_line)"
+        vk_drv="$(printf '%s' "${vk_drv}" | sanitize_line)"
+        if [[ -n "${gl_ver}" && -n "${vk_drv}" ]]; then
+            result="${selected_gpu}, ${gl_ver}, ${vk_drv}"
+        elif [[ -n "${gl_ver}" ]]; then
+            result="${selected_gpu}, ${gl_ver}"
+        elif [[ -n "${vk_drv}" ]]; then
+            result="${selected_gpu}, ${vk_drv}"
+        else
+            result="${selected_gpu}"
+        fi
+    fi
+
+    printf '%s' "${result}"
+}
+
+detect_display_mode() {
+    local mode=""
+    if command -v hyprctl >/dev/null 2>&1; then
+        mode="$(hyprctl monitors 2>/dev/null | awk '
+            /^[[:space:]]*[0-9]+x[0-9]+@[0-9.]+/ {
+                cur = $1
+                if (first == "") first = cur
+            }
+            /focused:[[:space:]]*yes/ {
+                if (cur != "") focused = cur
+            }
+            END {
+                sel = (focused != "") ? focused : first
+                if (sel != "") {
+                    split(sel, a, "@")
+                    split(a[1], dim, "x")
+                    if (dim[1] + 0 > 0 && dim[2] + 0 > 0 && a[2] + 0 > 0) {
+                        printf "%dx%d@%.0fHz", dim[1] + 0, dim[2] + 0, a[2] + 0
+                    }
+                }
+            }' || true)"
+    fi
+    if [[ -z "${mode}" ]] && command -v kscreen-doctor >/dev/null 2>&1; then
+        mode="$(kscreen-doctor -o 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g' | awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^[0-9]+x[0-9]+@[0-9.]+\*/) {
+                        tok = $i
+                        sub(/\*.*$/, "", tok)
+                        split(tok, a, "@")
+                        split(a[1], dim, "x")
+                        printf "%dx%d@%.0fHz", dim[1] + 0, dim[2] + 0, a[2] + 0
+                        exit
+                    }
+                }
+            }' || true)"
+    fi
+    if [[ -z "${mode}" ]] && command -v wlr-randr >/dev/null 2>&1; then
+        mode="$(wlr-randr 2>/dev/null | awk '
+            /current/ && /[0-9]+x[0-9]+ px, [0-9.]+ Hz/ {
+                split($1, dim, "x")
+                hz = $3 + 0
+                if (dim[1] + 0 > 0 && dim[2] + 0 > 0 && hz > 0) {
+                    printf "%dx%d@%.0fHz", dim[1] + 0, dim[2] + 0, hz
+                    exit
+                }
+            }' || true)"
+    fi
+    if [[ -z "${mode}" && -n "${DISPLAY:-}" ]] && command -v xrandr >/dev/null 2>&1; then
+        mode="$(xrandr --current 2>/dev/null | awk '
+            /^[[:space:]]+[0-9]+x[0-9]+/ && /\*/ {
+                split($1, dim, "x")
+                for (i = 2; i <= NF; i++) {
+                    if (index($i, "*") > 0) {
+                        hz = $i
+                        gsub(/[^0-9.]/, "", hz)
+                        if (dim[1] + 0 > 0 && dim[2] + 0 > 0 && hz + 0 > 0) {
+                            printf "%dx%d@%.0fHz", dim[1] + 0, dim[2] + 0, hz + 0
+                            exit
+                        }
+                    }
+                }
+            }' || true)"
+    fi
+    if [[ -n "${mode}" ]]; then
+        printf '%s' "${mode}" | sanitize_line
+    fi
+}
+
 # --- Metric 2: OS / Kernel ---
 OS_PRETTY="Linux"
 if [[ -r /etc/os-release ]]; then
@@ -260,20 +500,13 @@ else
     M3_DESKTOP="$(printf '%s (%s)' "${DE_LABEL}" "${SESSION_TYPE}" | sanitize_line)"
 fi
 
-# --- Metric 1 (initial): GPU / Driver ---
+# --- Provenance & Display Metadata ---
+SHIM_REV="$(git_path_rev "src")"
+COLLECTOR_REV="$(git_path_rev "scripts/compat-check.sh")"
+DISPLAY_MODE="$(detect_display_mode)"
+
+# --- Metrics 1, 5, 6, 7: Probe & Selected GPU/Driver ---
 M1_GPU_DRIVER="Unknown"
-if command -v nvidia-smi >/dev/null 2>&1; then
-    nv_line="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1 || true)"
-    if [[ -n "${nv_line}" ]]; then
-        gpu_name="${nv_line%%,*}"
-        drv_ver="${nv_line#*,}"
-        M1_GPU_DRIVER="$(printf '%s, NVIDIA %s' "${gpu_name}" "${drv_ver}" | sanitize_line)"
-    fi
-fi
-
-SHIM_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
-
-# --- Metrics 5, 6, 7: Probe ---
 M5_GLX_INIT="FAIL"
 M6_VK_EXT_MEM="FAIL"
 M7_EXT_SEM="FAIL"
@@ -291,6 +524,7 @@ FAIL_REASONS=()
 PARTIAL_REASONS=()
 
 if [[ -z "${DISPLAY:-}" ]]; then
+    M1_GPU_DRIVER="$(detect_gpu_driver_from_probe "")"
     M5_GLX_INIT="UNSUPPORTED (DISPLAY unset)"
     M6_VK_EXT_MEM="UNSUPPORTED (no X11/XWayland DISPLAY)"
     M7_EXT_SEM="UNSUPPORTED (no X11/XWayland DISPLAY)"
@@ -300,16 +534,7 @@ else
     PROBE_RC=0
     run_probe 15 "${PROBE_LOG}" || PROBE_RC=$?
 
-    if [[ "${M1_GPU_DRIVER}" == "Unknown" && -s "${PROBE_LOG}" ]]; then
-        vk_gpu="$(awk -F': ' '/^Selected Vulkan GPU:/{ print $2; exit }' "${PROBE_LOG}" || true)"
-        gl_ren="$(awk -F': ' '/^GL_RENDERER:/{ print $2; exit }' "${PROBE_LOG}" || true)"
-        gl_ver="$(awk -F': ' '/^GL_VERSION:/{ print $2; exit }' "${PROBE_LOG}" || true)"
-        if [[ -n "${vk_gpu}" ]]; then
-            M1_GPU_DRIVER="$(printf '%s (%s)' "${vk_gpu}" "${gl_ver:-unknown}" | sanitize_line)"
-        elif [[ -n "${gl_ren}" ]]; then
-            M1_GPU_DRIVER="$(printf '%s (%s)' "${gl_ren}" "${gl_ver:-unknown}" | sanitize_line)"
-        fi
-    fi
+    M1_GPU_DRIVER="$(detect_gpu_driver_from_probe "${PROBE_LOG}")"
 
     if grep -q '^GL_VENDOR:' "${PROBE_LOG}" && grep -q '^GL_RENDERER:' "${PROBE_LOG}"; then
         M5_GLX_INIT="PASS"
@@ -481,6 +706,7 @@ EOF
             fi
         else
             M9_SYNCVAL="Not installed (\`VkLayer_khronos_validation.json\` not found)"
+            PARTIAL_REASONS+=("SyncVal requested (--with-syncval) but VK_LAYER_KHRONOS_validation is not installed")
         fi
     fi
 
@@ -566,31 +792,46 @@ else
     NOTES="All checks passed cleanly; \`VK_EXT_present_mode_fifo_latest_ready=${FLR_STATUS}\`"
 fi
 
+if [[ -n "${DISPLAY_MODE}" ]]; then
+    NOTES="${NOTES}; \`display=${DISPLAY_MODE}\`"
+fi
+
 # --- Emit Sanitized 12-Metric Markdown Report ---
-{
-    printf '%s\n' "- **Overall Status:** \`${OVERALL_STATUS}\`"
-    printf '%s\n' "- **Shim Commit:** \`${SHIM_COMMIT}\`"
-    printf '\n'
-    printf '%s\n' "| # | Metric | Measured Result |"
-    printf '%s\n' "| :-: | :--- | :--- |"
-    printf '%s\n' "| 1 | **GPU / Driver** | ${M1_GPU_DRIVER} |"
-    printf '%s\n' "| 2 | **OS / Kernel** | ${M2_OS_KERNEL} |"
-    printf '%s\n' "| 3 | **Desktop Environment** | ${M3_DESKTOP} |"
-    printf '%s\n' "| 4 | **Rendering path** | \`${M4_RENDER_PATH}\` |"
-    printf '%s\n' "| 5 | **GLX initialization** | ${M5_GLX_INIT} |"
-    printf '%s\n' "| 6 | **Vulkan external memory** | ${M6_VK_EXT_MEM} |"
-    printf '%s\n' "| 7 | **External semaphore** | ${M7_EXT_SEM} |"
-    printf '%s\n' "| 8 | **Swapchain lifecycle** | ${M8_SWAPCHAIN} |"
-    printf '%s\n' "| 9 | **SyncVal** | ${M9_SYNCVAL} |"
-    printf '%s\n' "| 10 | **Stress test** | ${M10_STRESS} |"
-    printf '%s\n' "| 11 | **Fallback** | ${M11_FALLBACK} |"
-    printf '%s\n' "| 12 | **Benchmark** | ${M12_BENCH} |"
-    printf '\n'
-    printf '%s\n' "- **Notes:** ${NOTES}"
-} | sed -E \
-    -e 's/GPU-[0-9a-fA-F-]+/<REDACTED_UUID>/g' \
-    -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<REDACTED_UUID>/g' \
-    -e 's|/[h]ome/[^ /]+|<REDACTED_HOME>|g'
+emit_report() {
+    {
+        printf '%s\n' "- **Overall Status:** \`${OVERALL_STATUS}\`"
+        printf '%s\n' "- **Tested shim revision:** \`${SHIM_REV}\`"
+        printf '%s\n' "- **Collector revision:** \`${COLLECTOR_REV}\`"
+        printf '\n'
+        printf '%s\n' "| # | Metric | Measured Result |"
+        printf '%s\n' "| :-: | :--- | :--- |"
+        printf '%s\n' "| 1 | **GPU / Driver** | ${M1_GPU_DRIVER} |"
+        printf '%s\n' "| 2 | **OS / Kernel** | ${M2_OS_KERNEL} |"
+        printf '%s\n' "| 3 | **Desktop Environment** | ${M3_DESKTOP} |"
+        printf '%s\n' "| 4 | **Rendering path** | \`${M4_RENDER_PATH}\` |"
+        printf '%s\n' "| 5 | **GLX initialization** | ${M5_GLX_INIT} |"
+        printf '%s\n' "| 6 | **Vulkan external memory** | ${M6_VK_EXT_MEM} |"
+        printf '%s\n' "| 7 | **External semaphore** | ${M7_EXT_SEM} |"
+        printf '%s\n' "| 8 | **Swapchain lifecycle** | ${M8_SWAPCHAIN} |"
+        printf '%s\n' "| 9 | **SyncVal** | ${M9_SYNCVAL} |"
+        printf '%s\n' "| 10 | **Stress test** | ${M10_STRESS} |"
+        printf '%s\n' "| 11 | **Fallback** | ${M11_FALLBACK} |"
+        printf '%s\n' "| 12 | **Benchmark** | ${M12_BENCH} |"
+        printf '\n'
+        printf '%s\n' "- **Notes:** ${NOTES}"
+    } | sed -E \
+        -e 's/GPU-[0-9a-fA-F-]+/<REDACTED_UUID>/g' \
+        -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<REDACTED_UUID>/g' \
+        -e 's|/[h]ome/[^ /]+|<REDACTED_HOME>|g'
+}
+
+if [[ -n "${OUTPUT_FILE}" ]]; then
+    mkdir -p -- "$(dirname -- "${OUTPUT_FILE}")"
+    emit_report > "${OUTPUT_FILE}"
+    printf 'Compatibility report written to %s (status: %s)\n' "${OUTPUT_FILE}" "${OVERALL_STATUS}" >&2
+else
+    emit_report
+fi
 
 if [[ "${OVERALL_STATUS}" == "FAIL" ]]; then
     exit 1
