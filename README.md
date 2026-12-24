@@ -112,7 +112,7 @@ __GL_THREADED_OPTIMIZATIONS=1 \
 | `GLX_VK_LOG` | File path *(default: unset)* | Appends `[glx-vk][pid=... comm=...]` log and `[prof]` lines atomically (`O_APPEND \| O_CLOEXEC`, mode `0644`). |
 | `GLX_VK_DEBUG` | `1` *(default: `0`)* | Enables verbose lifecycle, resize, `dlsym`, and teardown diagnostics. |
 | `GLX_VK_PROFILE` | `1` *(default: `0`)* | Emits one `[prof]` per-stage timing summary (`gl_sig`, `fence`, `acq`, `sub`, `pres`, `gl_wait`, `dt`, `swap`) every `2.0s`. Zero overhead when unset/0. |
-| `GLX_VK_CHECK_GL_ERRORS` | `1` *(default: `0`)* | Polls `glGetError()` after each `glXSwapBuffers` (off by default to avoid NVIDIA threaded-GL pipeline stalls). |
+| `GLX_VK_CHECK_GL_ERRORS` | `1` *(default: `0`)* | **Diagnostic-only mode:** polls `glGetError()` inside interop sync, `glXMakeCurrent`, and `glXSwapBuffers`, which consumes the application's OpenGL error queue and can stall NVIDIA threaded GL. Leave unset/`0` in production so the application's OpenGL error queue is preserved intact. |
 | `GLX_VK_DISABLE` | `1` *(default: `0`)* | Forces pure pass-through without Vulkan or pbuffer initialization. |
 
 ---
@@ -166,6 +166,10 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
   timeout 5s ./test_glx --test-fault-handoff
 ```
 
+### Runtime Validation (`VK_LAYER_KHRONOS_validation` + SyncVal)
+
+Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 6 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, and multi-window `auto`/`fifo`): **29,784 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 fallbacks**. See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
+
 ---
 
 ## Benchmarks & Engineering Findings
@@ -209,6 +213,7 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
 - **Filter multi-process launchers:** Set `GLX_VK_ONLY_COMM=<process>` (e.g., `GLX_VK_ONLY_COMM=java`) so Electron/browser/shell parent launchers stay in silent pass-through while only the target OpenGL process is shimmed.
 - **A/B compare against native GLX:** Set `GLX_VK_DISABLE=1` to bypass Vulkan and pbuffer initialization completely without changing your launcher command.
 - **Capture diagnostics & timings:** Set `GLX_VK_DEBUG=1 GLX_VK_LOG=/tmp/glx-vk.log` to record lifecycle, resize, and native-fallback events atomically (add `GLX_VK_PROFILE=1` for 2-second per-stage swap timing summaries).
+- **GL error polling is diagnostic-only:** Only set `GLX_VK_CHECK_GL_ERRORS=1` when diagnosing shim interop errors—it calls `glGetError()` internally, which consumes the application's OpenGL error queue. Production paths (`GLX_VK_CHECK_GL_ERRORS=0`, the default) preserve the application's error queue intact.
 - **Direct State Access (DSA) apps:** OpenGL 4.5+ DSA FBO entrypoints (`glBlitNamedFramebuffer`, `glClearNamedFramebuffer*`) are not yet hooked; standard `glBindFramebuffer` + `glBlitFramebuffer` paths are covered.
 
 ---
