@@ -48,7 +48,8 @@ jobs:
             --suppress=missingIncludeSystem \
             --inline-suppr \
             --error-exitcode=1 \
-            glx_vk_present.c probe.c test_glx.c
+            -Isrc \
+            src/*.c probe.c test_glx.c
 
       - name: Check portability (no hardcoded /home/ paths)
         run: |
