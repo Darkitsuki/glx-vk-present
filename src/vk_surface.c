@@ -103,7 +103,7 @@ SHIM_INTERNAL WindowSurface *alloc_surface_locked(Display *dpy, Window win) {
             g_surfaces[i].swap_interval = pending_si;
             return &g_surfaces[i];
         }
-        if (reclaim_idx < 0 && g_surfaces[i].shim_disabled &&
+        if (reclaim_idx < 0 && surf_is_shim_disabled(&g_surfaces[i]) &&
             g_surfaces[i].ref_count <= 0 && !g_surfaces[i].tearing_down) {
             reclaim_idx = i;
         }
@@ -495,7 +495,7 @@ SHIM_INTERNAL bool create_vk_interop_ring(WindowSurface *surf, uint32_t w, uint3
 
     surf->width = w;
     surf->height = h;
-    surf->cur = 0;
+    surf_store_cur(surf, 0);
     surf->interop_gen++;
 
     log_msg("vk interop ring created (gen=%lu): %ux%u slots=%u dedicated=%s",
@@ -981,7 +981,7 @@ SHIM_INTERNAL bool init_vulkan_surface(WindowSurface *surf, uint32_t w, uint32_t
     if (!create_swapchain(surf, w, h)) return false;
     if (!create_vk_interop_ring(surf, surf->sc_width, surf->sc_height)) return false;
 
-    surf->initialized = true;
+    surf_set_initialized(surf, true);
     return true;
 }
 
@@ -1030,7 +1030,7 @@ SHIM_INTERNAL bool recreate_surface_and_sync_ctx(WindowSurface *surf, ContextEnt
     }
     if (FAULT_RECREATE_HIT(FP_RECREATE_SYNC_INTEROP_FAIL)) {
         log_err("[fault-inject] forcing sync_context_interop failure in recreate_surface_and_sync_ctx");
-        surf->gl_errors++;
+        surf_inc_gl_errors(surf);
         return false;
     }
     if (ce && !sync_context_interop(ce, surf)) {
@@ -1051,14 +1051,14 @@ SHIM_INTERNAL void teardown_surface_vk_locked(WindowSurface *surf) {
         prof_emit_and_reset(surf, mono_now_ns());
     }
 
-    if (!surf->logged_teardown && surf->initialized) {
+    if (!surf->logged_teardown && surf_is_initialized(surf)) {
         log_msg("teardown (win=0x%lx): frames_presented=%lu present_mode=%s resizes=%lu mode_switches=%lu gl_errors=%lu vk_errors=%lu",
                 (unsigned long)surf->win,
                 (unsigned long)surf->frames_presented,
                 present_mode_str(surf->present_mode),
                 (unsigned long)surf->resize_count,
                 (unsigned long)surf->mode_switches,
-                (unsigned long)surf->gl_errors,
+                (unsigned long)surf_load_gl_errors(surf),
                 (unsigned long)surf->vk_errors);
         surf->logged_teardown = true;
     }
@@ -1111,8 +1111,8 @@ SHIM_INTERNAL void teardown_surface_vk_locked(WindowSurface *surf) {
     surf->queue = VK_NULL_HANDLE;
     surf->pfn_vkGetMemoryFdKHR = NULL;
     surf->pfn_vkGetSemaphoreFdKHR = NULL;
-    surf->initialized = false;
-    surf->cur = 0;
+    surf_set_initialized(surf, false);
+    surf_store_cur(surf, 0);
 }
 
 SHIM_INTERNAL void teardown_surface_locked(WindowSurface *surf) {
@@ -1129,7 +1129,7 @@ SHIM_INTERNAL void teardown_surface_locked(WindowSurface *surf) {
 SHIM_INTERNAL void apply_swap_interval_locked(WindowSurface *surf, int interval) {
     int norm = (interval == 0) ? 0 : (interval < 0 ? 1 : interval);
     __atomic_store_n(&g_pending_swap_interval, norm, __ATOMIC_RELAXED);
-    if (!surf || !surf->initialized || surf->shim_disabled) return;
+    if (!surf || !surf_is_initialized(surf) || surf_is_shim_disabled(surf)) return;
 
     int old_interval = surf->swap_interval;
     surf->swap_interval = norm;
@@ -1148,7 +1148,7 @@ SHIM_INTERNAL void apply_swap_interval_locked(WindowSurface *surf, int interval)
             if (surf->swapchain == VK_NULL_HANDLE) {
                 log_err("swapchain lost during swap_interval switch; disabling shim for win=0x%lx",
                         (unsigned long)surf->win);
-                surf->shim_disabled = true;
+                surf_set_shim_disabled(surf, true);
                 teardown_surface_vk_locked(surf);
             }
         }

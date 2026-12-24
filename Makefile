@@ -9,8 +9,9 @@ SHIM_SRCS        := src/config_log.c src/vk_surface.c src/gl_interop.c src/glx_h
 SHIM_HDRS        := src/internal.h
 SHIM_CFLAGS      := $(shell pkg-config --cflags x11 vulkan) -Isrc -fPIC
 SHIM_LIBS        := $(shell pkg-config --libs x11 vulkan) -ldl -lpthread
+TSAN_CFLAGS      := $(shell pkg-config --cflags x11 vulkan) -Isrc -fsanitize=thread -g -O1 -Wall -Wextra -Werror
 
-.PHONY: all clean
+.PHONY: all clean test-tsan
 
 all: probe libglx_vk_present.so test_glx
 
@@ -26,5 +27,11 @@ libglx_vk_present_fi.so: $(SHIM_SRCS) $(SHIM_HDRS)
 test_glx: test_glx.c
 	$(CC) $(CFLAGS) $(GL_X11_CFLAGS) $< -o $@ $(GL_X11_LIBS)
 
+test_tsan_registry: test_tsan_registry.c $(SHIM_SRCS) $(SHIM_HDRS)
+	$(CC) $(TSAN_CFLAGS) $< -o $@ -ldl -lpthread
+
+test-tsan: test_tsan_registry
+	TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" ./test_tsan_registry
+
 clean:
-	rm -f probe libglx_vk_present.so libglx_vk_present_fi.so test_glx
+	rm -f probe libglx_vk_present.so libglx_vk_present_fi.so test_glx test_tsan_registry

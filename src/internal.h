@@ -252,6 +252,38 @@ static inline uint64_t mono_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static inline bool surf_is_initialized(const WindowSurface *surf) {
+    return __atomic_load_n(&surf->initialized, __ATOMIC_ACQUIRE);
+}
+
+static inline void surf_set_initialized(WindowSurface *surf, bool v) {
+    __atomic_store_n(&surf->initialized, v, __ATOMIC_RELEASE);
+}
+
+static inline bool surf_is_shim_disabled(const WindowSurface *surf) {
+    return __atomic_load_n(&surf->shim_disabled, __ATOMIC_ACQUIRE);
+}
+
+static inline void surf_set_shim_disabled(WindowSurface *surf, bool v) {
+    __atomic_store_n(&surf->shim_disabled, v, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t surf_load_cur(const WindowSurface *surf) {
+    return __atomic_load_n(&surf->cur, __ATOMIC_ACQUIRE);
+}
+
+static inline void surf_store_cur(WindowSurface *surf, uint32_t cur) {
+    __atomic_store_n(&surf->cur, cur, __ATOMIC_RELEASE);
+}
+
+static inline void surf_inc_gl_errors(WindowSurface *surf) {
+    __atomic_fetch_add(&surf->gl_errors, 1, __ATOMIC_RELAXED);
+}
+
+static inline uint64_t surf_load_gl_errors(const WindowSurface *surf) {
+    return __atomic_load_n(&surf->gl_errors, __ATOMIC_RELAXED);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Compile-gated fault-injection hooks (zero overhead in production builds)   */
 /* -------------------------------------------------------------------------- */

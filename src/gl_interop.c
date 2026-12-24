@@ -99,8 +99,9 @@ SHIM_INTERNAL void destroy_context_gl_interop(ContextEntry *ce, bool ctx_is_curr
 
 SHIM_INTERNAL void bind_logical_fbos_for_context(ContextEntry *ce, const WindowSurface *surf) {
     if (!real_glBindFramebuffer) return;
-    GLuint draw_target = ce->logical_draw_fbo ? ce->logical_draw_fbo : ce->gl_fbo[surf->cur];
-    GLuint read_target = ce->logical_read_fbo ? ce->logical_read_fbo : ce->gl_fbo[surf->cur];
+    uint32_t cur = surf_load_cur(surf);
+    GLuint draw_target = ce->logical_draw_fbo ? ce->logical_draw_fbo : ce->gl_fbo[cur];
+    GLuint read_target = ce->logical_read_fbo ? ce->logical_read_fbo : ce->gl_fbo[cur];
     real_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_target);
     real_glBindFramebuffer(GL_READ_FRAMEBUFFER, read_target);
 }
@@ -193,7 +194,7 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
             log_err("failed to allocate GL interop object handles (slot %u: mem=%u tex=%u rbo=%u fbo=%u sem_gl=%u sem_vk=%u)",
                     i, ce->gl_mem[i], ce->gl_tex[i], ce->gl_rbo[i], ce->gl_fbo[i],
                     ce->gl_sem_gl_done[i], ce->gl_sem_vk_done[i]);
-            surf->gl_errors++;
+            surf_inc_gl_errors(surf);
             goto fail;
         }
     }
@@ -222,7 +223,7 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
             GLenum ge = real_glGetError();
             if (ge != GL_NO_ERROR) {
                 log_err("glImportMemoryFdEXT(slot %d) GL error 0x%x", i, ge);
-                surf->gl_errors++;
+                surf_inc_gl_errors(surf);
                 goto fail;
             }
         }
@@ -242,7 +243,7 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
             GLenum ge = real_glGetError();
             if (ge != GL_NO_ERROR) {
                 log_err("glTextureStorageMem2DEXT(slot %d) GL error 0x%x", i, ge);
-                surf->gl_errors++;
+                surf_inc_gl_errors(surf);
                 goto fail;
             }
         }
@@ -258,7 +259,7 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
         GLenum fb_status = real_glCheckFramebufferStatus(GL_FRAMEBUFFER);
         if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
             log_err("interop_fbo[%d] incomplete: 0x%x", i, fb_status);
-            surf->gl_errors++;
+            surf_inc_gl_errors(surf);
             goto fail;
         }
 
@@ -289,7 +290,7 @@ SHIM_INTERNAL bool sync_context_interop(ContextEntry *ce, WindowSurface *surf) {
             GLenum ge = real_glGetError();
             if (ge != GL_NO_ERROR) {
                 log_err("glImportSemaphoreFdEXT(slot %d) GL error 0x%x", i, ge);
-                surf->gl_errors++;
+                surf_inc_gl_errors(surf);
                 goto fail;
             }
         }
@@ -373,7 +374,7 @@ static GLenum translate_default_attachment(GLenum att) {
 static GLuint redirect_bind_fbo(GLenum target, GLuint framebuffer) {
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_draw_surf;
-    if (!g_disable && ce && ce->has_gl_interop && surf && surf->initialized && !surf->shim_disabled) {
+    if (!g_disable && ce && ce->has_gl_interop && surf && surf_is_initialized(surf) && !surf_is_shim_disabled(surf)) {
         if (target == GL_FRAMEBUFFER) {
             ce->logical_draw_fbo = framebuffer;
             ce->logical_read_fbo = framebuffer;
@@ -383,7 +384,7 @@ static GLuint redirect_bind_fbo(GLenum target, GLuint framebuffer) {
             ce->logical_read_fbo = framebuffer;
         }
         if (framebuffer == 0) {
-            framebuffer = ce->gl_fbo[surf->cur];
+            framebuffer = ce->gl_fbo[surf_load_cur(surf)];
         }
     }
     return framebuffer;
@@ -421,7 +422,7 @@ void APIENTRY glGetIntegerv(GLenum pname, GLint *data) {
 
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_draw_surf;
-    if (!g_disable && ce && ce->has_gl_interop && surf && surf->initialized && !surf->shim_disabled && data != NULL) {
+    if (!g_disable && ce && ce->has_gl_interop && surf && surf_is_initialized(surf) && !surf_is_shim_disabled(surf) && data != NULL) {
         switch (pname) {
             case GL_DRAW_FRAMEBUFFER_BINDING: /* == GL_FRAMEBUFFER_BINDING */
                 if (ce->logical_draw_fbo == 0 || is_ctx_interop_fbo(ce, (GLuint)(*data))) {
@@ -456,7 +457,7 @@ void APIENTRY glDrawBuffer(GLenum buf) {
 
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_draw_surf;
-    if (!g_disable && ce && ce->has_gl_interop && surf && surf->initialized && !surf->shim_disabled && ce->logical_draw_fbo == 0) {
+    if (!g_disable && ce && ce->has_gl_interop && surf && surf_is_initialized(surf) && !surf_is_shim_disabled(surf) && ce->logical_draw_fbo == 0) {
         ce->logical_draw_buf = buf;
         buf = translate_default_buf(buf);
     }
@@ -467,7 +468,7 @@ static void draw_buffers_common(GLsizei n, const GLenum *bufs, PFNGLDRAWBUFFERSP
     if (!fn) return;
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_draw_surf;
-    if (!g_disable && ce && ce->has_gl_interop && surf && surf->initialized && !surf->shim_disabled && ce->logical_draw_fbo == 0 && n > 0 && bufs != NULL) {
+    if (!g_disable && ce && ce->has_gl_interop && surf && surf_is_initialized(surf) && !surf_is_shim_disabled(surf) && ce->logical_draw_fbo == 0 && n > 0 && bufs != NULL) {
         ce->logical_draw_buf = bufs[0];
         GLenum stack_bufs[16];
         GLenum *tmp = (n <= 16) ? stack_bufs : (GLenum *)malloc((size_t)n * sizeof(GLenum));
@@ -501,7 +502,7 @@ void APIENTRY glReadBuffer(GLenum mode) {
 
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_read_surf;
-    if (!g_disable && ce && ce->has_gl_interop && surf && surf->initialized && !surf->shim_disabled && ce->logical_read_fbo == 0) {
+    if (!g_disable && ce && ce->has_gl_interop && surf && surf_is_initialized(surf) && !surf_is_shim_disabled(surf) && ce->logical_read_fbo == 0) {
         ce->logical_read_buf = mode;
         mode = translate_default_buf(mode);
     }
@@ -511,7 +512,7 @@ void APIENTRY glReadBuffer(GLenum mode) {
 static GLenum remap_fbo0_attachment_if_needed(GLenum target, GLenum attachment) {
     ContextEntry *ce = tls_ctx;
     WindowSurface *surf = tls_draw_surf;
-    if (!g_disable && ce && ce->has_gl_interop && surf && surf->initialized && !surf->shim_disabled) {
+    if (!g_disable && ce && ce->has_gl_interop && surf && surf_is_initialized(surf) && !surf_is_shim_disabled(surf)) {
         bool is_fbo0 = (target == GL_READ_FRAMEBUFFER)
             ? (ce->logical_read_fbo == 0)
             : (ce->logical_draw_fbo == 0);

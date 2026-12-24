@@ -38,6 +38,10 @@ jobs:
         run: |
           ! nm -C libglx_vk_present.so | grep -i fault
 
+      - name: Run host-only ThreadSanitizer (TSan) registry stress
+        run: |
+          make test-tsan
+
       - name: Run shellcheck
         run: |
           shellcheck run-with-shim.sh
