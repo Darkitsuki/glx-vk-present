@@ -24,6 +24,7 @@ After building cleanly (`make clean all CFLAGS="-Wall -Wextra -Werror -O2"`), ru
 ```
 
 - **SyncVal status semantics:** When `--with-syncval` is passed and `VK_LAYER_KHRONOS_validation` is not installed, Overall Status degrades to `PARTIAL` (never `PASS`). Omitting `--with-syncval` leaves SyncVal as `Not run` and remains eligible for `PASS`.
+- **Watchdog timeout (`GLX_TEST_WATCHDOG_SECONDS`):** `test_glx`'s Stage-3 deadlock watchdog defaults to `10s` in production/native runs; `./scripts/compat-check.sh --with-syncval` passes `GLX_TEST_WATCHDOG_SECONDS=30` (preserving explicit user overrides) with a `90s` external hard timeout and zero auto-retries.
 - **Privacy:** Hostname and email are not collected; home-directory paths and GPU UUIDs are automatically redacted from emitted reports.
 
 ### Manual Step-by-Step Commands
@@ -136,7 +137,7 @@ Measured via `./scripts/compat-check.sh --with-syncval`:
 
 ## 12-Metric Evidence Rubric & Contributor Report Template
 
-All contributor compatibility submissions via PR or Issue MUST report all **12 metrics** below (omit home-directory paths, personal usernames/emails, and GPU UUIDs):
+Community contributors can submit reports directly via the [Compatibility Report Issue Form](../.github/ISSUE_TEMPLATE/compatibility-report.yml) (or PR). All compatibility submissions MUST report all **12 metrics** below (omit home-directory paths, personal usernames/emails, and GPU UUIDs):
 
 | # | Metric | Required Evidence |
 | :-: | :--- | :--- |

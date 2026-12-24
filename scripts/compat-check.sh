@@ -687,11 +687,13 @@ khronos_validation.log_filename = stdout
 EOF
             SV_LOG="${TMP_DIR}/syncval.log"
             ALL_SHIM_LOGS+=("${SV_LOG}")
+            sv_watchdog="${GLX_TEST_WATCHDOG_SECONDS:-30}"
             sv_rc=0
             run_shimmed 90 "${SV_LOG}" \
                 "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation" \
                 "VK_LAYER_SETTINGS_PATH=${VAL_SETTINGS}" \
                 "GLX_VK_DEBUG=1" \
+                "GLX_TEST_WATCHDOG_SECONDS=${sv_watchdog}" \
                 -- --test-concurrent-stress || sv_rc=$?
 
             vuid_cnt="$(grep -cE 'VUID-' "${SV_LOG}" || true)"

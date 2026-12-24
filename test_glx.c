@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
 #include <math.h>
 #include <time.h>
 #include <pthread.h>
@@ -1153,7 +1154,12 @@ typedef struct {
     int ctx1_state;
     int abort_stage3;
 
+    uint64_t stage_start_ns;
+    unsigned int watchdog_timeout_sec;
+    bool watchdog_from_env;
     uint64_t heartbeat_ns[4];
+    uint64_t progress_count[4];
+    const char *thread_phase[4];
     int thread_done[4];
     int workers_bcd_done;
     int stop_watchdog;
@@ -1168,8 +1174,33 @@ typedef struct {
     unsigned long errors;
 } CsStage3State;
 
+static unsigned int cs_get_watchdog_timeout_sec(bool *from_env_out) {
+    if (from_env_out) *from_env_out = false;
+    const char *env = getenv("GLX_TEST_WATCHDOG_SECONDS");
+    if (!env || env[0] == '\0') return 10U;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end == env || errno != 0) return 10U;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0' || v <= 0) return 10U;
+    if (v > 300) v = 300;
+    if (from_env_out) *from_env_out = true;
+    return (unsigned int)v;
+}
+
+static inline void cs_stage3_heartbeat(CsStage3State *st, int tid, const char *phase) {
+    __atomic_store_n(&st->thread_phase[tid], phase, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&st->progress_count[tid], 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->heartbeat_ns[tid], mono_now_ns_test(), __ATOMIC_RELEASE);
+}
+
 static void *cs_stage3_watchdog(void *arg) {
+    static const char *const k_names[4] = {
+        "A(w1_render)", "B(wb_ctd)", "C(wave_churn)", "D(resize_churn)"
+    };
     CsStage3State *st = (CsStage3State *)arg;
+    uint64_t timeout_ns = (uint64_t)st->watchdog_timeout_sec * 1000000000ULL;
     struct timespec sleep_ts = { .tv_sec = 0, .tv_nsec = 100000000L }; /* 100ms */
     while (!__atomic_load_n(&st->stop_watchdog, __ATOMIC_ACQUIRE)) {
         nanosleep(&sleep_ts, NULL);
@@ -1177,9 +1208,37 @@ static void *cs_stage3_watchdog(void *arg) {
         for (int t = 0; t < 4; t++) {
             if (__atomic_load_n(&st->thread_done[t], __ATOMIC_ACQUIRE)) continue;
             uint64_t hb = __atomic_load_n(&st->heartbeat_ns[t], __ATOMIC_ACQUIRE);
-            if (hb > 0 && now > hb && (now - hb) > 10000000000ULL) {
-                fprintf(stderr, "test_glx[concurrent-stress]: FATAL Stage 3 deadlock watchdog triggered on thread %d (stalled %.2fs)\n",
-                        t, (double)(now - hb) * 1e-9);
+            if (hb > 0 && now > hb && (now - hb) > timeout_ns) {
+                double stall_s = (double)(now - hb) * 1e-9;
+                double elapsed_s = (now > st->stage_start_ns)
+                                       ? ((double)(now - st->stage_start_ns) * 1e-9)
+                                       : 0.0;
+                uint64_t prog = __atomic_load_n(&st->progress_count[t], __ATOMIC_ACQUIRE);
+                const char *phase = __atomic_load_n(&st->thread_phase[t], __ATOMIC_ACQUIRE);
+                fprintf(stderr,
+                        "test_glx[concurrent-stress]: FATAL Stage 3 deadlock watchdog triggered "
+                        "(stage=Stage3/4-thread-interleaving, thread=%d/%s, subphase=%s, "
+                        "last_hb_progress=%llu, hb_age=%.3fs/%.0fms, stage_elapsed=%.3fs, "
+                        "timeout=%us [%s])\n",
+                        t, k_names[t], phase ? phase : "unknown",
+                        (unsigned long long)prog, stall_s, stall_s * 1000.0,
+                        elapsed_s, st->watchdog_timeout_sec,
+                        st->watchdog_from_env ? "GLX_TEST_WATCHDOG_SECONDS" : "default");
+                fprintf(stderr, "test_glx[concurrent-stress]: Stage 3 worker progress summary:\n");
+                for (int j = 0; j < 4; j++) {
+                    int done_j = __atomic_load_n(&st->thread_done[j], __ATOMIC_ACQUIRE);
+                    uint64_t hb_j = __atomic_load_n(&st->heartbeat_ns[j], __ATOMIC_ACQUIRE);
+                    uint64_t prog_j = __atomic_load_n(&st->progress_count[j], __ATOMIC_ACQUIRE);
+                    const char *phase_j = __atomic_load_n(&st->thread_phase[j], __ATOMIC_ACQUIRE);
+                    double age_j = (hb_j > 0 && now > hb_j) ? ((double)(now - hb_j) * 1e-9) : 0.0;
+                    bool stalled_j = (!done_j && hb_j > 0 && now > hb_j && (now - hb_j) > timeout_ns);
+                    fprintf(stderr,
+                            "  worker[%d] %-14s: state=%s subphase=%-18s progress=%llu hb_age=%.3fs\n",
+                            j, k_names[j],
+                            done_j ? "DONE" : (stalled_j ? "STALLED" : "ACTIVE"),
+                            phase_j ? phase_j : "unknown",
+                            (unsigned long long)prog_j, age_j);
+                }
                 fflush(stderr);
                 abort();
             }
@@ -1190,7 +1249,7 @@ static void *cs_stage3_watchdog(void *arg) {
 
 static void *cs_stage3_thread_a(void *arg) {
     CsStage3State *st = (CsStage3State *)arg;
-    __atomic_store_n(&st->heartbeat_ns[0], mono_now_ns_test(), __ATOMIC_RELEASE);
+    cs_stage3_heartbeat(st, 0, "init_ctx1");
 
     /* Initialize W1 surface & publish active_ctx1 BEFORE releasing B/C/D on b_start */
     GLXContext cur_ctx = glXCreateNewContext(st->dpy, st->fbc, GLX_RGBA_TYPE, NULL, True);
@@ -1199,6 +1258,7 @@ static void *cs_stage3_thread_a(void *arg) {
         __atomic_fetch_add(&st->errors, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&st->abort_stage3, 1, __ATOMIC_RELEASE);
         pthread_barrier_wait(&st->b_start);
+        cs_stage3_heartbeat(st, 0, "done");
         __atomic_store_n(&st->thread_done[0], 1, __ATOMIC_RELEASE);
         return NULL;
     }
@@ -1211,10 +1271,12 @@ static void *cs_stage3_thread_a(void *arg) {
         __atomic_fetch_add(&st->ctx_destroyed, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&st->abort_stage3, 1, __ATOMIC_RELEASE);
         pthread_barrier_wait(&st->b_start);
+        cs_stage3_heartbeat(st, 0, "done");
         __atomic_store_n(&st->thread_done[0], 1, __ATOMIC_RELEASE);
         return NULL;
     }
 
+    cs_stage3_heartbeat(st, 0, "w1_warmup");
     for (int f = 0; f < 4; f++) {
         int cw = __atomic_load_n(&st->w1_w, __ATOMIC_RELAXED);
         int ch = __atomic_load_n(&st->w1_h, __ATOMIC_RELAXED);
@@ -1228,15 +1290,15 @@ static void *cs_stage3_thread_a(void *arg) {
     st->ctx1_state = CS_CTX1_ACTIVE;
     pthread_mutex_unlock(&st->ctx1_mu);
 
-    __atomic_store_n(&st->heartbeat_ns[0], mono_now_ns_test(), __ATOMIC_RELEASE);
+    cs_stage3_heartbeat(st, 0, "barrier_wait");
     pthread_barrier_wait(&st->b_start);
-    __atomic_store_n(&st->heartbeat_ns[0], mono_now_ns_test(), __ATOMIC_RELEASE);
+    cs_stage3_heartbeat(st, 0, "render_loop");
 
     unsigned long iter = 0;
     int pending_frames = 0;
     bool cur_destroyed_by_b = false;
     while (__atomic_load_n(&st->workers_bcd_done, __ATOMIC_ACQUIRE) < 3 || cur_destroyed_by_b) {
-        __atomic_store_n(&st->heartbeat_ns[0], mono_now_ns_test(), __ATOMIC_RELEASE);
+        cs_stage3_heartbeat(st, 0, "render_loop");
         int cw = __atomic_load_n(&st->w1_w, __ATOMIC_RELAXED);
         int ch = __atomic_load_n(&st->w1_h, __ATOMIC_RELAXED);
         draw_triangle((float)((iter % 360) * 5.0), cw, ch);
@@ -1264,6 +1326,7 @@ static void *cs_stage3_thread_a(void *arg) {
         } else {
             pending_frames++;
             if (pending_frames >= 5) {
+                cs_stage3_heartbeat(st, 0, "ctx1_switch");
                 /* Transition cleanly to a fresh context (finalizes deferred destroy of cur_ctx) */
                 GLXContext next_ctx = glXCreateNewContext(st->dpy, st->fbc, GLX_RGBA_TYPE, NULL, True);
                 if (!next_ctx) {
@@ -1291,6 +1354,7 @@ static void *cs_stage3_thread_a(void *arg) {
         }
     }
 
+    cs_stage3_heartbeat(st, 0, "final_unbind");
     if (!glXMakeCurrent(st->dpy, None, NULL)) {
         fprintf(stderr, "test_glx[cs-s3-A]: ERROR final unbind failed\n");
         __atomic_fetch_add(&st->errors, 1, __ATOMIC_RELAXED);
@@ -1309,18 +1373,26 @@ static void *cs_stage3_thread_a(void *arg) {
         __atomic_fetch_add(&st->ctx_destroyed, 1, __ATOMIC_RELAXED);
     }
 
+    cs_stage3_heartbeat(st, 0, "done");
     __atomic_store_n(&st->thread_done[0], 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
 static void *cs_stage3_thread_b(void *arg) {
     CsStage3State *st = (CsStage3State *)arg;
-    __atomic_store_n(&st->heartbeat_ns[1], mono_now_ns_test(), __ATOMIC_RELEASE);
+    cs_stage3_heartbeat(st, 1, "barrier_wait");
     pthread_barrier_wait(&st->b_start);
     struct timespec poll_ts = { .tv_sec = 0, .tv_nsec = 5000000L }; /* 5ms */
 
     for (int i = 0; i < 6; i++) {
-        __atomic_store_n(&st->heartbeat_ns[1], mono_now_ns_test(), __ATOMIC_RELEASE);
+        cs_stage3_heartbeat(st, 1, "wb_churn");
+        if (i == 0) {
+            const char *sim_stall = getenv("GLX_TEST_WATCHDOG_SIMULATE_STALL");
+            if (sim_stall && strcmp(sim_stall, "1") == 0) {
+                struct timespec stall_ts = { .tv_sec = (time_t)(st->watchdog_timeout_sec + 2U), .tv_nsec = 0 };
+                nanosleep(&stall_ts, NULL);
+            }
+        }
         Window wb = create_test_window(st->dpy, st->screen, st->vi, st->cmap, 200, 150, true, "test_glx (cs s3 B)");
         GLXContext cb = glXCreateNewContext(st->dpy, st->fbc, GLX_RGBA_TYPE, NULL, True);
         if (wb != None) __atomic_fetch_add(&st->surf_created, 1, __ATOMIC_RELAXED);
@@ -1358,7 +1430,7 @@ static void *cs_stage3_thread_b(void *arg) {
         if ((i & 1) == 1) {
             GLXContext victim = NULL;
             while (!__atomic_load_n(&st->abort_stage3, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&st->heartbeat_ns[1], mono_now_ns_test(), __ATOMIC_RELEASE);
+                cs_stage3_heartbeat(st, 1, "ctx1_destroy_wait");
                 pthread_mutex_lock(&st->ctx1_mu);
                 if (st->ctx1_state == CS_CTX1_ACTIVE && st->active_ctx1 != NULL) {
                     victim = st->active_ctx1;
@@ -1377,6 +1449,7 @@ static void *cs_stage3_thread_b(void *arg) {
         }
     }
 
+    cs_stage3_heartbeat(st, 1, "done");
     __atomic_fetch_add(&st->workers_bcd_done, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&st->thread_done[1], 1, __ATOMIC_RELEASE);
     return NULL;
@@ -1384,7 +1457,7 @@ static void *cs_stage3_thread_b(void *arg) {
 
 static void *cs_stage3_thread_c(void *arg) {
     CsStage3State *st = (CsStage3State *)arg;
-    __atomic_store_n(&st->heartbeat_ns[2], mono_now_ns_test(), __ATOMIC_RELEASE);
+    cs_stage3_heartbeat(st, 2, "barrier_wait");
     pthread_barrier_wait(&st->b_start);
 
     for (int wave = 0; wave < 2; wave++) {
@@ -1392,7 +1465,7 @@ static void *cs_stage3_thread_c(void *arg) {
         GLXContext ctxs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
 
         for (int w = 0; w < 4; w++) {
-            __atomic_store_n(&st->heartbeat_ns[2], mono_now_ns_test(), __ATOMIC_RELEASE);
+            cs_stage3_heartbeat(st, 2, "wave_win_create");
             wins[w] = create_test_window(st->dpy, st->screen, st->vi, st->cmap, 180, 140, true, "test_glx (cs s3 C)");
             if (wins[w] != None) {
                 __atomic_fetch_add(&st->surf_created, 1, __ATOMIC_RELAXED);
@@ -1401,7 +1474,7 @@ static void *cs_stage3_thread_c(void *arg) {
             }
         }
         for (int c = 0; c < 6; c++) {
-            __atomic_store_n(&st->heartbeat_ns[2], mono_now_ns_test(), __ATOMIC_RELEASE);
+            cs_stage3_heartbeat(st, 2, "wave_ctx_swap");
             ctxs[c] = glXCreateNewContext(st->dpy, st->fbc, GLX_RGBA_TYPE, NULL, True);
             if (!ctxs[c]) {
                 __atomic_fetch_add(&st->errors, 1, __ATOMIC_RELAXED);
@@ -1428,6 +1501,7 @@ static void *cs_stage3_thread_c(void *arg) {
                 __atomic_fetch_add(&st->errors, 1, __ATOMIC_RELAXED);
             }
         }
+        cs_stage3_heartbeat(st, 2, "wave_cleanup");
         for (int c = 0; c < 6; c++) {
             if (ctxs[c]) {
                 glXDestroyContext(st->dpy, ctxs[c]);
@@ -1444,6 +1518,7 @@ static void *cs_stage3_thread_c(void *arg) {
         __atomic_fetch_add(&st->interleavings, 1, __ATOMIC_RELAXED);
     }
 
+    cs_stage3_heartbeat(st, 2, "done");
     __atomic_fetch_add(&st->workers_bcd_done, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&st->thread_done[2], 1, __ATOMIC_RELEASE);
     return NULL;
@@ -1451,14 +1526,14 @@ static void *cs_stage3_thread_c(void *arg) {
 
 static void *cs_stage3_thread_d(void *arg) {
     CsStage3State *st = (CsStage3State *)arg;
-    __atomic_store_n(&st->heartbeat_ns[3], mono_now_ns_test(), __ATOMIC_RELEASE);
+    cs_stage3_heartbeat(st, 3, "barrier_wait");
     pthread_barrier_wait(&st->b_start);
 
     PFNGLXSWAPINTERVALEXTPROC p_si_ext =
         (PFNGLXSWAPINTERVALEXTPROC)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalEXT");
 
     for (int i = 0; i < 6; i++) {
-        __atomic_store_n(&st->heartbeat_ns[3], mono_now_ns_test(), __ATOMIC_RELEASE);
+        cs_stage3_heartbeat(st, 3, "w1_resize_si");
 
         /* Resize W1 + toggle swap interval on W1 cross-thread */
         int nw = 320 + (i % 3) * 80;
@@ -1471,6 +1546,7 @@ static void *cs_stage3_thread_d(void *arg) {
             p_si_ext(st->dpy, st->w1, (i & 1) ? 0 : 1);
         }
 
+        cs_stage3_heartbeat(st, 3, "w2_w3_churn");
         /* Create/destroy churn on W2 and W3 */
         Window w2 = create_test_window(st->dpy, st->screen, st->vi, st->cmap, 200, 150, true, "test_glx (cs s3 W2)");
         Window w3 = create_test_window(st->dpy, st->screen, st->vi, st->cmap, 200, 150, true, "test_glx (cs s3 W3)");
@@ -1511,6 +1587,7 @@ static void *cs_stage3_thread_d(void *arg) {
         __atomic_fetch_add(&st->interleavings, 1, __ATOMIC_RELAXED);
     }
 
+    cs_stage3_heartbeat(st, 3, "done");
     __atomic_fetch_add(&st->workers_bcd_done, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&st->thread_done[3], 1, __ATOMIC_RELEASE);
     return NULL;
@@ -2712,7 +2789,13 @@ int main(int argc, char **argv) {
                 pthread_barrier_init(&st.b_start, NULL, 4);
                 pthread_mutex_init(&st.ctx1_mu, NULL);
                 uint64_t t0_ns = mono_now_ns_test();
-                for (int t = 0; t < 4; t++) st.heartbeat_ns[t] = t0_ns;
+                st.stage_start_ns = t0_ns;
+                st.watchdog_timeout_sec = cs_get_watchdog_timeout_sec(&st.watchdog_from_env);
+                for (int t = 0; t < 4; t++) {
+                    st.heartbeat_ns[t] = t0_ns;
+                    st.progress_count[t] = 0;
+                    st.thread_phase[t] = "starting";
+                }
 
                 pthread_t th_wd, th_a, th_b, th_c, th_d;
                 bool wd_ok = (pthread_create(&th_wd, NULL, cs_stage3_watchdog, &st) == 0);
