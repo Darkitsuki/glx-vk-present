@@ -146,6 +146,9 @@ GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-stress
 # Cross-thread glXDestroyContext deferral (GLX 1.4): concurrent Thread B destroy while
 # Thread A renders/rebinds/switches + concurrent ctx3 slot isolation + FD leak check
 GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-cross-thread-destroy
+
+# Transactional rollback on failed switch/unbind while destroy_pending + FD leak check
+GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-cross-thread-destroy-failed-unbind
 ```
 
 ### Fault-Injection Tests
@@ -176,7 +179,7 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
 
 ### Runtime Validation (`VK_LAYER_KHRONOS_validation` + SyncVal) & Compatibility
 
-Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 8 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, multi-window `auto`/`fifo`, `--test-stress`, and `--test-cross-thread-destroy`): **30,019 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 fallbacks**. See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
+Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 9 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, multi-window `auto`/`fifo`, `--test-stress`, `--test-cross-thread-destroy`, and `--test-cross-thread-destroy-failed-unbind`): **30,043 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 fallbacks**. See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
 
 For verified hardware/compositor configurations, open `v0.2.0` test targets (A-05), and the contributor test checklist, see [docs/compatibility.md](docs/compatibility.md).
 

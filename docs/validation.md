@@ -49,7 +49,7 @@ Verbatim loader activation proof confirming instance and device layer insertion:
 [Vulkan Loader] INFO | LAYER:   Inserted device layer "VK_LAYER_KHRONOS_validation" (/usr/lib/libVkLayer_khronos_validation.so)
 ```
 
-### 2. Run the 8-Scenario Validation Matrix
+### 2. Run the 9-Scenario Validation Matrix
 
 ```bash
 COMMON_ENV="VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_SETTINGS_PATH=/tmp/glx_vk_layer_settings.txt GLX_VK_DEBUG=1"
@@ -62,11 +62,12 @@ timeout 15s env $COMMON_ENV GLX_VK_PRESENT_MODE=auto ./run-with-shim.sh ./test_g
 timeout 15s env $COMMON_ENV GLX_VK_PRESENT_MODE=fifo ./run-with-shim.sh ./test_glx --test-multi-window --seconds 2
 timeout 45s env $COMMON_ENV ./run-with-shim.sh ./test_glx --test-stress --stress-resizes 15 --stress-contexts 12 --stress-windows 18
 timeout 30s env $COMMON_ENV ./run-with-shim.sh ./test_glx --test-cross-thread-destroy
+timeout 30s env $COMMON_ENV ./run-with-shim.sh ./test_glx --test-cross-thread-destroy-failed-unbind
 ```
 
 ## Validation Matrix Results
 
-Across all 8 lifecycle scenarios (**30,019 total presented frames**): **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 validation warnings**, **0 `vk_errors`/`gl_errors`**, and **0 native GLX fallbacks**.
+Across all 9 lifecycle scenarios (**30,043 total presented frames**): **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 validation warnings**, **0 `vk_errors`/`gl_errors`**, and **0 native GLX fallbacks**.
 
 | Scenario | Command | Exit | `VUID-*` Errors | `SYNC-*` Hazards | Warnings | `vk_errors` / `gl_errors` | Teardown Summary |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -77,7 +78,12 @@ Across all 8 lifecycle scenarios (**30,019 total presented frames**): **0 `VUID-
 | `05_multi_window_auto` | `GLX_VK_PRESENT_MODE=auto --test-multi-window --seconds 2` | `0` | `0` | `0` | `0` | `0` / `0` | Win1: `5809` (`FIFO_LATEST_READY_EXT`, `resizes=1`); Win2: `5324` (`IMMEDIATE`, `resizes=1`, `mode_switches=1`) |
 | `06_multi_window_fifo` | `GLX_VK_PRESENT_MODE=fifo --test-multi-window --seconds 2` | `0` | `0` | `0` | `0` | `0` / `0` | Win1: `290` (`FIFO`, `resizes=1`); Win2: `290` (`FIFO`, `resizes=1`) |
 | `07_stress_syncval` | `--test-stress --stress-resizes 15 --stress-contexts 12 --stress-windows 18` | `0` | `0` | `0` | `0` | `0` / `0` | `frames=110` (`win1` `frames_presented=53`, `resizes=15`), `fd_baseline=65 -> fd_after=65` (`fd_delta=0`), `errors=0` |
-| `08_cross_thread_destroy` | `--test-cross-thread-destroy` | `0` | `0` | `0` | `0` | `0` / `0` | `cycles=4`, `frames=125` (cross-thread unbind, same-context rebind while `destroy_pending`, direct context switch, concurrent `ctx3` slot isolation), `fd_baseline=33 -> fd_after=33` (`fd_delta=0`), `errors=0` |
+| `08_cross_thread_destroy` | `--test-cross-thread-destroy` | `0` | `0` | `0` | `0` | `0` / `0` | `cycles=4`, `frames=125` (cross-thread unbind, same-binding repeat while `destroy_pending`, direct context switch, concurrent `ctx3` slot isolation), `fd_baseline=33 -> fd_after=33` (`fd_delta=0`), `errors=0` |
+| `09_cross_thread_destroy_failed_unbind` | `--test-cross-thread-destroy-failed-unbind` | `0` | `0` | `0` | `0` | `0` / `0` | `failed_switch_ok=1`, `frames=24` (`win1` `frames_presented=17`, rollback `gen=2`), `fd_baseline=33 -> fd_after=33` (`fd_delta=0`), `errors=0` |
+
+### Failed-Unbind Fault-Injection Rollback (`unbind_makecurrent_fail`)
+
+Under `libglx_vk_present_fi.so` with `GLX_VK_FAULT_POINT=unbind_makecurrent_fail GLX_VK_FAULT_AT=1 GLX_VK_FAULT_COUNT=1` (`--test-cross-thread-destroy-failed-unbind --expect-failed-unbind`), both failed-switch (`gen=2`) and failed-unbind (`gen=3`) transactional rollbacks completed with exit `0`: `failed_switch_ok=1`, `failed_unbind_ok=1`, `frames=36` (`win1` `frames_presented=29`), `fd_baseline=33 -> fd_after=33` (`fd_delta=0`), `errors=0`, `vk_errors=0`, `gl_errors=0`, and `0` native GLX fallbacks.
 
 ### Production Stress Run (`--test-stress`)
 
