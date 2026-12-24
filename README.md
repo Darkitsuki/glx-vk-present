@@ -60,7 +60,7 @@ App (GLX / LWJGL 2 / dlopen("libGL.so.1") + dlsym)
 | `test_tsan_registry.c` | Host-only CPU ThreadSanitizer (`make test-tsan`) harness exercising registry and lifecycle concurrency without an X server or GPU driver |
 | `run-with-shim.sh` | Portable NVIDIA PRIME offload + `LD_PRELOAD` launcher wrapper |
 | `Makefile` | Builds `probe`, `libglx_vk_present.so`, `test_glx`, compile-gated `libglx_vk_present_fi.so`, and `test-tsan` |
-| `.github/workflows/ci.yml` | GPU-free CI (`-Werror` builds, zero-fault production symbol check, `make test-tsan`, `shellcheck`, `cppcheck`, portability check) |
+| `.github/workflows/ci.yml` | GPU-free CI (`-Werror` builds, zero-fault & 24-hook ABI symbol checks, `make test-tsan`, `shellcheck`, `cppcheck`, portability check) |
 
 ---
 
@@ -241,6 +241,7 @@ For verified hardware/compositor configurations, open `v0.2.0` test targets (A-0
 
 ## Known Limitations
 
+- **Multithreaded Xlib (`XInitThreads()`):** Applications that use Xlib concurrently from multiple threads must initialize Xlib threading support by calling `XInitThreads()` before any other Xlib function. The shim intentionally does not call `XInitThreads()` itself because Xlib requires it before the application's first Xlib call.
 - Direct State Access (DSA) FBO entrypoints (e.g., `glBlitNamedFramebuffer`, `glClearNamedFramebuffer*`) are not yet hooked; standard `glBindFramebuffer` + `glBlitFramebuffer` paths are covered.
 - Targets X11 / XWayland (`VK_KHR_xlib_surface`) only.
 - Developed and tested on NVIDIA's Linux open-kernel / proprietary driver stack.

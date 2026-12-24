@@ -38,6 +38,12 @@ jobs:
         run: |
           ! nm -C libglx_vk_present.so | grep -i fault
 
+      - name: Verify exported production hook count (24 ABI hooks)
+        run: |
+          count=$(nm -D --defined-only libglx_vk_present.so | awk '$2 == "T" { count++ } END { print count+0 }')
+          echo "Exported production hooks: $count"
+          test "$count" -eq 24
+
       - name: Run host-only ThreadSanitizer (TSan) registry stress
         run: |
           make test-tsan

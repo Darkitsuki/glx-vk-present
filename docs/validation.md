@@ -5,7 +5,9 @@ This document records the **A-04** runtime validation pass verifying `glx-vk-pre
 ## Test Environment
 
 - **Date:** `2026-12-25`
-- **Commit / Release:** `7ef19f1` (`v0.1.1`)
+- **Commit / Release:**
+  - **A-04 historical baseline (`01`–`06`):** `7ef19f1` (`v0.1.1`)
+  - **v0.2.0 lifecycle & P1 concurrent validation (`07`–`10` & TSan):** `fa9c4e8` (with `c41c951` for docs)
 - **OS / Compositor:** Arch Linux, Hyprland + XWayland
 - **GPU / Driver:** Hybrid PRIME — Intel iGPU + NVIDIA GeForce RTX 3050 Ti Laptop GPU (4 GB), `nvidia-open-dkms 620.85.02`
 - **Validation Layer:** `vulkan-validation-layers 1.4.370.0-1`
@@ -92,7 +94,8 @@ Across all 10 lifecycle scenarios (**30,614 total presented frames**): **0 `VUID
 ### Host-Only ThreadSanitizer (`make test-tsan`)
 
 - **Harness (`test_tsan_registry.c`):** Unity-built under `gcc -fsanitize=thread -g -O1 -Wall -Wextra -Werror` with headless CPU-only X11/GLX/GL/Vulkan stubs (no X server or GPU driver), wired into GitHub Actions CI (`make test-tsan` with `TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1"`).
-- **Coverage & Result:** 5 concurrent scenarios (`>32` contexts + P2-a first-bind race, `>16` surfaces + `glXDestroyWindow` mid-swap, cross-thread destroy + `target_busy` rollback, P1-B same-window guard + P1-A `shim_disabled` failed-`MakeCurrent`, and concurrent `glXSwapInterval*` + GL hot-path hooks + teardown): `48` threads, `~1,800` ops (`1,836 / 1,791 / 1,847`), 3/3 runs `EXIT=0`, **0 data races**, **0 TSan suppressions**.
+- **Coverage & Result:** 5 concurrent scenarios (`>32` contexts + P2-a first-bind race, `>16` surfaces + `glXDestroyWindow` mid-swap, cross-thread destroy + `target_busy` rollback, P1-B same-window guard + P1-A `shim_disabled` failed-`MakeCurrent`, and concurrent `glXSwapInterval*` + GL hot-path hooks + teardown): `48` total worker-thread instances spawned across sequential scenario groups (max `4` concurrent workers at a time, joined between groups), `~1,800` ops (`1,836 / 1,791 / 1,847`), 3/3 runs `EXIT=0`, **0 data races**, **0 TSan suppressions**.
+- **Scope:** Because the harness uses CPU-only X11/GLX/GL/Vulkan stubs, it verifies shim logic and registry/lifecycle concurrency rather than internal NVIDIA driver, Xlib runtime, or Vulkan ICD thread safety.
 - **Real Race Caught & Fixed (`P2-e`):** Initial TSan execution caught a real data race on `g_surfaces[i].shim_disabled` (`glXSwapBuffers` write under `surf_lock` at `src/glx_hooks.c:1702` vs. `alloc_surface_locked` read under `g_registry_lock` at `src/vk_surface.c:106`). Fixed cleanly with `__atomic_*` accessors in `src/internal.h` (`surf_is_initialized`/`surf_set_initialized`, `surf_is_shim_disabled`/`surf_set_shim_disabled`, `surf_load_cur`/`surf_store_cur`, `surf_inc_gl_errors`/`surf_load_gl_errors`).
 
 ### Failed-Unbind Fault-Injection Rollback (`unbind_makecurrent_fail`)
