@@ -7,12 +7,14 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <pthread.h>
 
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/glx.h>
+#include <GL/glxext.h>
 
 static double now_sec(void) {
     struct timespec ts;
@@ -20,10 +22,175 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static void draw_triangle(float angle, int width, int height) {
+    glViewport(0, 0, width, height);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    glClearColor(0.11f, 0.11f, 0.18f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    float aspect = (height > 0) ? ((float)width / (float)height) : 1.0f;
+    glOrtho(-aspect, aspect, -1.0, 1.0, -1.0, 1.0);
+
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glRotatef(angle, 0.0f, 0.0f, 1.0f);
+
+    glBegin(GL_TRIANGLES);
+        glColor3f(0.95f, 0.55f, 0.66f);
+        glVertex3f(0.0f, 0.7f, 0.0f);
+        glColor3f(0.54f, 0.71f, 0.98f);
+        glVertex3f(-0.65f, -0.55f, 0.0f);
+        glColor3f(0.65f, 0.89f, 0.63f);
+        glVertex3f(0.65f, -0.55f, 0.0f);
+    glEnd();
+}
+
+typedef struct {
+    Display *dpy;
+    Window win;
+    GLXContext ctx;
+    int width;
+    int height;
+    double duration_sec;
+    unsigned long frames;
+    unsigned long errors;
+    bool split_blit_ok;
+    bool swap_interval_ok;
+} WorkerArgs;
+
+static void *stage2_worker_thread(void *arg) {
+    WorkerArgs *wa = (WorkerArgs *)arg;
+
+    if (!glXMakeCurrent(wa->dpy, wa->win, wa->ctx)) {
+        fprintf(stderr, "test_glx[worker]: ERROR glXMakeCurrent failed\n");
+        wa->errors++;
+        return NULL;
+    }
+
+    PFNGLGENFRAMEBUFFERSPROC p_glGenFramebuffers =
+        (PFNGLGENFRAMEBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glGenFramebuffers");
+    PFNGLDELETEFRAMEBUFFERSPROC p_glDeleteFramebuffers =
+        (PFNGLDELETEFRAMEBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glDeleteFramebuffers");
+    PFNGLBINDFRAMEBUFFERPROC p_glBindFramebuffer =
+        (PFNGLBINDFRAMEBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glBindFramebuffer");
+    PFNGLFRAMEBUFFERTEXTURE2DPROC p_glFramebufferTexture2D =
+        (PFNGLFRAMEBUFFERTEXTURE2DPROC)glXGetProcAddressARB((const GLubyte *)"glFramebufferTexture2D");
+    PFNGLFRAMEBUFFERRENDERBUFFERPROC p_glFramebufferRenderbuffer =
+        (PFNGLFRAMEBUFFERRENDERBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glFramebufferRenderbuffer");
+    PFNGLCHECKFRAMEBUFFERSTATUSPROC p_glCheckFramebufferStatus =
+        (PFNGLCHECKFRAMEBUFFERSTATUSPROC)glXGetProcAddressARB((const GLubyte *)"glCheckFramebufferStatus");
+    PFNGLGENRENDERBUFFERSPROC p_glGenRenderbuffers =
+        (PFNGLGENRENDERBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glGenRenderbuffers");
+    PFNGLDELETERENDERBUFFERSPROC p_glDeleteRenderbuffers =
+        (PFNGLDELETERENDERBUFFERSPROC)glXGetProcAddressARB((const GLubyte *)"glDeleteRenderbuffers");
+    PFNGLBINDRENDERBUFFERPROC p_glBindRenderbuffer =
+        (PFNGLBINDRENDERBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glBindRenderbuffer");
+    PFNGLRENDERBUFFERSTORAGEPROC p_glRenderbufferStorage =
+        (PFNGLRENDERBUFFERSTORAGEPROC)glXGetProcAddressARB((const GLubyte *)"glRenderbufferStorage");
+    PFNGLBLITFRAMEBUFFERPROC p_glBlitFramebuffer =
+        (PFNGLBLITFRAMEBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glBlitFramebuffer");
+    PFNGLXSWAPINTERVALEXTPROC p_glXSwapIntervalEXT =
+        (PFNGLXSWAPINTERVALEXTPROC)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalEXT");
+
+    /* Create app-owned offscreen FBO (simulating Minecraft Framebuffer.java) */
+    GLuint app_fbo = 0, app_tex = 0, app_rbo = 0;
+    p_glGenFramebuffers(1, &app_fbo);
+    glGenTextures(1, &app_tex);
+    glBindTexture(GL_TEXTURE_2D, app_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, wa->width, wa->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    p_glGenRenderbuffers(1, &app_rbo);
+    p_glBindRenderbuffer(GL_RENDERBUFFER, app_rbo);
+    p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, wa->width, wa->height);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, app_fbo);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, app_tex, 0);
+    p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, app_rbo);
+    if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "test_glx[worker]: ERROR app_fbo incomplete\n");
+        wa->errors++;
+    }
+
+    /* Switch swap interval to 0 (uncapped) for worker phase */
+    if (p_glXSwapIntervalEXT) {
+        p_glXSwapIntervalEXT(wa->dpy, wa->win, 0);
+        wa->swap_interval_ok = true;
+    } else {
+        fprintf(stderr, "test_glx[worker]: ERROR glXSwapIntervalEXT not resolved\n");
+        wa->errors++;
+    }
+
+    bool checked_split = false;
+    double t0 = now_sec();
+    while (now_sec() - t0 < wa->duration_sec) {
+        float angle = (float)((now_sec() - t0) * 180.0);
+
+        /* Render into app-owned offscreen FBO */
+        p_glBindFramebuffer(GL_FRAMEBUFFER, app_fbo);
+        draw_triangle(angle, wa->width, wa->height);
+
+        /* Split READ=app_fbo / DRAW=0 and blit into FBO 0 */
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER, app_fbo);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+
+        if (!checked_split) {
+            GLint rfb = -1, dfb = -1;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+            if ((GLuint)rfb != app_fbo || dfb != 0) {
+                fprintf(stderr, "test_glx[worker]: ERROR split FBO mismatch read=%d (expected %u) draw=%d (expected 0)\n",
+                        rfb, app_fbo, dfb);
+                wa->errors++;
+            } else {
+                wa->split_blit_ok = true;
+            }
+            checked_split = true;
+        }
+
+        p_glBlitFramebuffer(0, 0, wa->width, wa->height,
+                            0, 0, wa->width, wa->height,
+                            GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        GLenum ge = glGetError();
+        if (ge != GL_NO_ERROR) {
+            fprintf(stderr, "test_glx[worker]: frame %lu GL error 0x%x\n", wa->frames, ge);
+            wa->errors++;
+        }
+
+        glXSwapBuffers(wa->dpy, wa->win);
+        wa->frames++;
+    }
+
+    /* Switch swap interval back to 1 before handing off */
+    if (p_glXSwapIntervalEXT) {
+        p_glXSwapIntervalEXT(wa->dpy, wa->win, 1);
+    }
+
+    p_glDeleteFramebuffers(1, &app_fbo);
+    p_glDeleteRenderbuffers(1, &app_rbo);
+    glDeleteTextures(1, &app_tex);
+
+    if (!glXMakeCurrent(wa->dpy, None, NULL)) {
+        fprintf(stderr, "test_glx[worker]: ERROR glXMakeCurrent(None) failed\n");
+        wa->errors++;
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
+    XInitThreads();
+
     double max_seconds = 3.0;
     int width = 800;
     int height = 600;
+    bool test_stage2 = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
@@ -32,6 +199,8 @@ int main(int argc, char **argv) {
             width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--test-stage2") == 0) {
+            test_stage2 = true;
         }
     }
 
@@ -90,7 +259,7 @@ int main(int argc, char **argv) {
 
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
-    XStoreName(dpy, win, "test_glx (GLX -> Vulkan Present)");
+    XStoreName(dpy, win, test_stage2 ? "test_glx (Stage 2)" : "test_glx (GLX -> Vulkan Present)");
     XMapWindow(dpy, win);
     XSync(dpy, False);
 
@@ -107,8 +276,9 @@ int main(int argc, char **argv) {
     printf("test_glx: GL_RENDERER = %s\n", (const char *)glGetString(GL_RENDERER));
     printf("test_glx: GL_VERSION  = %s\n", (const char *)glGetString(GL_VERSION));
 
-    /* Verify hooked FBO/buffer state spoofing */
     unsigned long gl_errors = 0;
+
+    /* Common FBO 0 & buffer query verification */
     GLint draw_fb = -1, read_fb = -1;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
@@ -124,78 +294,160 @@ int main(int argc, char **argv) {
     if (p_glBindFramebuffer) {
         p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
-    if (draw_fb != 0) {
-        fprintf(stderr, "test_glx: ERROR after glBindFramebuffer(0), got draw=%d\n", draw_fb);
-        gl_errors++;
+
+    if (test_stage2) {
+        GLint draw_buf = 0, draw_buf0 = 0, read_buf = 0;
+        glGetIntegerv(GL_DRAW_BUFFER, &draw_buf);
+        glGetIntegerv(GL_DRAW_BUFFER0, &draw_buf0);
+        glGetIntegerv(GL_READ_BUFFER, &read_buf);
+        if (draw_buf != GL_BACK || draw_buf0 != GL_BACK || read_buf != GL_BACK) {
+            fprintf(stderr, "test_glx[stage2]: ERROR buffer query translation failed (draw=0x%x draw0=0x%x read=0x%x)\n",
+                    draw_buf, draw_buf0, read_buf);
+            gl_errors++;
+        }
+
+        PFNGLDRAWBUFFERSARBPROC p_glDrawBuffersARB =
+            (PFNGLDRAWBUFFERSARBPROC)glXGetProcAddressARB((const GLubyte *)"glDrawBuffersARB");
+        if (p_glDrawBuffersARB) {
+            GLenum b = GL_BACK;
+            p_glDrawBuffersARB(1, &b);
+        }
+
+        PFNGLBINDFRAMEBUFFEREXTPROC p_glBindFramebufferEXT =
+            (PFNGLBINDFRAMEBUFFEREXTPROC)glXGetProcAddressARB((const GLubyte *)"glBindFramebufferEXT");
+        PFNGLBINDFRAMEBUFFERPROC p_glBindFramebufferARB =
+            (PFNGLBINDFRAMEBUFFERPROC)glXGetProcAddressARB((const GLubyte *)"glBindFramebufferARB");
+        if (p_glBindFramebufferEXT) p_glBindFramebufferEXT(GL_FRAMEBUFFER, 0);
+        if (p_glBindFramebufferARB) p_glBindFramebufferARB(GL_FRAMEBUFFER, 0);
+
+        PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC p_glGetFboAtt =
+            (PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC)glXGetProcAddressARB(
+                (const GLubyte *)"glGetFramebufferAttachmentParameteriv");
+        if (p_glGetFboAtt) {
+            GLint red_bits = 0, depth_bits = 0, stencil_bits = 0;
+            p_glGetFboAtt(GL_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &red_bits);
+            p_glGetFboAtt(GL_FRAMEBUFFER, GL_DEPTH, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depth_bits);
+            p_glGetFboAtt(GL_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencil_bits);
+            printf("test_glx[stage2]: FBO0 attachment queries: red=%d depth=%d stencil=%d\n",
+                   red_bits, depth_bits, stencil_bits);
+            if (red_bits != 8 || depth_bits != 24 || stencil_bits != 8) {
+                fprintf(stderr, "test_glx[stage2]: ERROR unexpected FBO0 attachment bits\n");
+                gl_errors++;
+            }
+        }
     }
+
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
         fprintf(stderr, "test_glx: init GL error 0x%x\n", err);
         gl_errors++;
     }
 
-    glViewport(0, 0, width, height);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-
     double t_start = now_sec();
     unsigned long frames = 0;
     bool running = true;
 
-    while (running) {
-        while (XPending(dpy) > 0) {
-            XEvent ev;
-            XNextEvent(dpy, &ev);
-            if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == wm_delete) {
-                running = false;
-            } else if (ev.type == KeyPress) {
-                KeySym ks = XLookupKeysym(&ev.xkey, 0);
-                if (ks == XK_Escape || ks == XK_q) running = false;
-            } else if (ev.type == ConfigureNotify) {
-                if (ev.xconfigure.width > 0 && ev.xconfigure.height > 0) {
-                    width = ev.xconfigure.width;
-                    height = ev.xconfigure.height;
-                    glViewport(0, 0, width, height);
-                }
+    if (test_stage2) {
+        double phase_sec = (max_seconds > 0.0) ? (max_seconds / 3.0) : 1.0;
+
+        /* Phase 1: Main thread renders with default swap_interval=1 */
+        double p1_start = now_sec();
+        while (now_sec() - p1_start < phase_sec) {
+            draw_triangle((float)((now_sec() - t_start) * 90.0), width, height);
+            if ((err = glGetError()) != GL_NO_ERROR) {
+                fprintf(stderr, "test_glx[main-p1]: GL error 0x%x\n", err);
+                gl_errors++;
             }
+            glXSwapBuffers(dpy, win);
+            frames++;
         }
 
-        double elapsed = now_sec() - t_start;
-        if (max_seconds > 0.0 && elapsed >= max_seconds) {
-            break;
-        }
-
-        float angle = (float)(elapsed * 90.0);
-        glClearColor(0.11f, 0.11f, 0.18f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        float aspect = (height > 0) ? ((float)width / (float)height) : 1.0f;
-        glOrtho(-aspect, aspect, -1.0, 1.0, -1.0, 1.0);
-
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
-        glRotatef(angle, 0.0f, 0.0f, 1.0f);
-
-        glBegin(GL_TRIANGLES);
-            glColor3f(0.95f, 0.55f, 0.66f);
-            glVertex3f(0.0f, 0.7f, 0.0f);
-            glColor3f(0.54f, 0.71f, 0.98f);
-            glVertex3f(-0.65f, -0.55f, 0.0f);
-            glColor3f(0.65f, 0.89f, 0.63f);
-            glVertex3f(0.65f, -0.55f, 0.0f);
-        glEnd();
-
-        err = glGetError();
-        if (err != GL_NO_ERROR) {
-            fprintf(stderr, "test_glx: frame %lu GL error 0x%x\n", frames, err);
+        /* Phase 2: Hand off context to worker thread */
+        if (!glXMakeCurrent(dpy, None, NULL)) {
+            fprintf(stderr, "test_glx[stage2]: ERROR main glXMakeCurrent(None) failed\n");
             gl_errors++;
         }
 
-        glXSwapBuffers(dpy, win);
-        frames++;
+        WorkerArgs wa = {
+            .dpy = dpy,
+            .win = win,
+            .ctx = ctx,
+            .width = width,
+            .height = height,
+            .duration_sec = phase_sec,
+            .frames = 0,
+            .errors = 0,
+            .split_blit_ok = false,
+            .swap_interval_ok = false
+        };
+        pthread_t th;
+        if (pthread_create(&th, NULL, stage2_worker_thread, &wa) != 0) {
+            fprintf(stderr, "test_glx[stage2]: ERROR pthread_create failed\n");
+            gl_errors++;
+        } else {
+            pthread_join(th, NULL);
+        }
+        frames += wa.frames;
+        gl_errors += wa.errors;
+
+        printf("test_glx[stage2]: worker handoff frames=%lu split_blit=%s swap_interval=%s worker_errors=%lu\n",
+               wa.frames,
+               wa.split_blit_ok ? "OK" : "FAIL",
+               wa.swap_interval_ok ? "OK" : "FAIL",
+               wa.errors);
+        if (!wa.split_blit_ok || !wa.swap_interval_ok || wa.frames == 0) {
+            gl_errors++;
+        }
+
+        /* Phase 3: Main thread re-acquires context and renders final phase */
+        if (!glXMakeCurrent(dpy, win, ctx)) {
+            fprintf(stderr, "test_glx[stage2]: ERROR main re-acquire glXMakeCurrent failed\n");
+            gl_errors++;
+        } else {
+            double p3_start = now_sec();
+            while (now_sec() - p3_start < phase_sec) {
+                draw_triangle((float)((now_sec() - t_start) * 90.0), width, height);
+                if ((err = glGetError()) != GL_NO_ERROR) {
+                    fprintf(stderr, "test_glx[main-p3]: GL error 0x%x\n", err);
+                    gl_errors++;
+                }
+                glXSwapBuffers(dpy, win);
+                frames++;
+            }
+        }
+    } else {
+        while (running) {
+            while (XPending(dpy) > 0) {
+                XEvent ev;
+                XNextEvent(dpy, &ev);
+                if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == wm_delete) {
+                    running = false;
+                } else if (ev.type == KeyPress) {
+                    KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                    if (ks == XK_Escape || ks == XK_q) running = false;
+                } else if (ev.type == ConfigureNotify) {
+                    if (ev.xconfigure.width > 0 && ev.xconfigure.height > 0) {
+                        width = ev.xconfigure.width;
+                        height = ev.xconfigure.height;
+                    }
+                }
+            }
+
+            double elapsed = now_sec() - t_start;
+            if (max_seconds > 0.0 && elapsed >= max_seconds) {
+                break;
+            }
+
+            draw_triangle((float)(elapsed * 90.0), width, height);
+            err = glGetError();
+            if (err != GL_NO_ERROR) {
+                fprintf(stderr, "test_glx: frame %lu GL error 0x%x\n", frames, err);
+                gl_errors++;
+            }
+
+            glXSwapBuffers(dpy, win);
+            frames++;
+        }
     }
 
     double total = now_sec() - t_start;

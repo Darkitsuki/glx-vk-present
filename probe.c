@@ -58,6 +58,9 @@ static const char *present_mode_name(VkPresentModeKHR mode) {
         case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
         case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR: return "SHARED_DEMAND_REFRESH";
         case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "SHARED_CONTINUOUS_REFRESH";
+#ifdef VK_EXT_present_mode_fifo_latest_ready
+        case VK_PRESENT_MODE_FIFO_LATEST_READY_EXT: return "FIFO_LATEST_READY_EXT";
+#endif
         default: return "UNKNOWN";
     }
 }
@@ -328,6 +331,18 @@ int main(void) {
         printf("  %-28s : %s\n", req_vk_dev_exts[i], found ? "OK" : "MISSING");
         if (!found) exit_code = 1;
     }
+#ifdef VK_EXT_present_mode_fifo_latest_ready
+    bool has_flr_ext = false;
+    for (uint32_t j = 0; j < dev_ext_count; j++) {
+        if (strcmp(dev_exts[j].extensionName, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) == 0) {
+            has_flr_ext = true;
+            break;
+        }
+    }
+    printf("  %-28s : %s (optional)\n",
+           VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME,
+           has_flr_ext ? "OK" : "NOT_ADVERTISED");
+#endif
     free(dev_exts);
 
     VkXlibSurfaceCreateInfoKHR surf_ci = {
