@@ -49,7 +49,7 @@ Verbatim loader activation proof confirming instance and device layer insertion:
 [Vulkan Loader] INFO | LAYER:   Inserted device layer "VK_LAYER_KHRONOS_validation" (/usr/lib/libVkLayer_khronos_validation.so)
 ```
 
-### 2. Run the 6-Scenario Validation Matrix
+### 2. Run the 7-Scenario Validation Matrix
 
 ```bash
 COMMON_ENV="VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_SETTINGS_PATH=/tmp/glx_vk_layer_settings.txt GLX_VK_DEBUG=1"
@@ -60,11 +60,12 @@ timeout 15s env $COMMON_ENV ./run-with-shim.sh ./test_glx --test-dlsym --seconds
 timeout 15s env $COMMON_ENV ./run-with-shim.sh ./test_glx --test-gl-error-preserve
 timeout 15s env $COMMON_ENV GLX_VK_PRESENT_MODE=auto ./run-with-shim.sh ./test_glx --test-multi-window --seconds 2
 timeout 15s env $COMMON_ENV GLX_VK_PRESENT_MODE=fifo ./run-with-shim.sh ./test_glx --test-multi-window --seconds 2
+timeout 45s env $COMMON_ENV ./run-with-shim.sh ./test_glx --test-stress --stress-resizes 15 --stress-contexts 12 --stress-windows 18
 ```
 
 ## Validation Matrix Results
 
-Across all 6 lifecycle scenarios (**29,784 total presented frames**): **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 validation warnings**, **0 `vk_errors`/`gl_errors`**, and **0 native GLX fallbacks**.
+Across all 7 lifecycle scenarios (**29,894 total presented frames**): **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 validation warnings**, **0 `vk_errors`/`gl_errors`**, and **0 native GLX fallbacks**.
 
 | Scenario | Command | Exit | `VUID-*` Errors | `SYNC-*` Hazards | Warnings | `vk_errors` / `gl_errors` | Teardown Summary |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -74,6 +75,11 @@ Across all 6 lifecycle scenarios (**29,784 total presented frames**): **0 `VUID-
 | `04_gl_error_preserve` | `--test-gl-error-preserve` | `0` | `0` | `0` | `0` | `0` / `0` | `frames_presented=24`, `FIFO_LATEST_READY_EXT`, `resizes=0`, `mode_switches=2` |
 | `05_multi_window_auto` | `GLX_VK_PRESENT_MODE=auto --test-multi-window --seconds 2` | `0` | `0` | `0` | `0` | `0` / `0` | Win1: `5809` (`FIFO_LATEST_READY_EXT`, `resizes=1`); Win2: `5324` (`IMMEDIATE`, `resizes=1`, `mode_switches=1`) |
 | `06_multi_window_fifo` | `GLX_VK_PRESENT_MODE=fifo --test-multi-window --seconds 2` | `0` | `0` | `0` | `0` | `0` / `0` | Win1: `290` (`FIFO`, `resizes=1`); Win2: `290` (`FIFO`, `resizes=1`) |
+| `07_stress_syncval` | `--test-stress --stress-resizes 15 --stress-contexts 12 --stress-windows 18` | `0` | `0` | `0` | `0` | `0` / `0` | `frames=110` (`win1` `frames_presented=53`, `resizes=15`), `fd_baseline=65 -> fd_after=65` (`fd_delta=0`), `errors=0` |
+
+### Production Stress Run (`--test-stress`)
+
+Full default stress verification (`timeout 30s env GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-stress`) completed with exit `0`: `resizes=60`, `contexts=40` (non-current `glXDestroyContext` while `ctx1` remains current across both FBO `0` and an app-owned FBO), `windows=24` (`> MAX_SURFACES=16`), `frames=296` (`win1` `frames_presented=168`, `resizes=60`), `fd_baseline=65 -> fd_after=65` (`fd_delta=0`), `errors=0`, `vk_errors=0`, `gl_errors=0`, and `0` native GLX fallbacks.
 
 ## Scope & Known Limitations
 

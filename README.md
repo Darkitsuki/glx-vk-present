@@ -138,6 +138,10 @@ GLX_VK_PROFILE=1 GLX_VK_ONLY_COMM=test_glx ./run-with-shim.sh ./test_glx --test-
 ./run-with-shim.sh ./test_glx --test-multi-window --seconds 3
 GLX_VK_PRESENT_MODE=fifo ./run-with-shim.sh ./test_glx --test-multi-window --seconds 3
 ./run-with-shim.sh ./test_glx --test-multi-window --win-a-load 200 --seconds 3
+
+# Bounded stress suite: continuous resize (60x), non-current glXDestroyContext (40x),
+# window create/destroy slot reuse (24x > MAX_SURFACES), and /proc/self/fd leak check
+GLX_VK_DEBUG=1 ./run-with-shim.sh ./test_glx --test-stress
 ```
 
 ### Fault-Injection Tests
@@ -166,9 +170,11 @@ env -u __EGL_VENDOR_LIBRARY_FILENAMES -u MESA_VK_DEVICE_SELECT \
   timeout 5s ./test_glx --test-fault-handoff
 ```
 
-### Runtime Validation (`VK_LAYER_KHRONOS_validation` + SyncVal)
+### Runtime Validation (`VK_LAYER_KHRONOS_validation` + SyncVal) & Compatibility
 
-Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 6 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, and multi-window `auto`/`fifo`): **29,784 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 fallbacks**. See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
+Core Vulkan validation and Synchronization Validation (SyncVal) were verified with `vulkan-validation-layers 1.4.370.0-1` across 7 lifecycle scenarios (baseline + resize, Stage 2 cross-thread handoff + swap-interval switching, `dlsym`/GLX 1.3, `--test-gl-error-preserve`, multi-window `auto`/`fifo`, and `--test-stress`): **29,894 presented frames**, **0 `VUID-*` errors**, **0 `SYNC-*` hazards**, **0 warnings**, and **0 fallbacks**. See [docs/validation.md](docs/validation.md) for settings, loader proof, and reproduction commands.
+
+For verified hardware/compositor configurations, open `v0.2.0` test targets (A-05), and the contributor test checklist, see [docs/compatibility.md](docs/compatibility.md).
 
 ---
 
