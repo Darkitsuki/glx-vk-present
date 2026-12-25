@@ -5,7 +5,7 @@
 Zero-host-copy **GLX -> Vulkan Present** `LD_PRELOAD` shim (`libglx_vk_present.so`) for Linux / XWayland NVIDIA Hybrid PRIME systems.
 
 Recreates NVIDIA Windows' *"Layered on DXGI"* presentation model on Linux by isolating OpenGL/GLX rendering onto an offscreen external-memory interop ring buffer (eliminating GPU-to-CPU host readback) and presenting through **Vulkan Xlib WSI** via a GPU-side `vkCmdBlitImage` Y-flip with explicit synchronization (`GL_EXT_memory_object_fd` + `GL_EXT_semaphore_fd`).
-
+> **Call for Wave 2 Testers (`v0.2.0`):** Running an NVIDIA Turing (GTX 16 / RTX 20), Ada (RTX 40), or Blackwell (RTX 50) GPU? Help verify `glx-vk-present` in ~1–2 minutes (Linux or non-destructive Live USB) — see [Discussion #1](https://github.com/Darkitsuki/glx-vk-present/discussions/1).
 ---
 
 ## Motivation & Architecture
