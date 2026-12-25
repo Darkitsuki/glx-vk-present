@@ -70,6 +70,7 @@ Every compatibility entry and contributor report MUST use one of these 4 status 
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | Arch Linux (`7.3.9-arch1-1`), Hyprland `0.57.2` + XWayland | Intel iGPU + NVIDIA GeForce RTX 3050 Ti Laptop GPU 4 GB (`NVIDIA PRIME`, 144 Hz display) | `nvidia-open-dkms 620.85.02` | `v0.1.1` / `fa9c4e8` / `d44d364` | **`PASS`** | Verified via `./scripts/compat-check.sh --with-syncval` (`PASS`, `fd_delta=0`, `0` unexpected fallbacks; `auto` `p50=0.158ms`/`p95=1.287ms`/`p99=2.128ms`, `fifo` `p50=6.949ms`/`p95=7.634ms`/`p99=8.107ms` at `144.1 FPS`), 10/10 fault-injection suites, and Khronos Validation + SyncVal `1.4.370.0-1` (10 scenarios, `30,614` frames, `0` `VUID-*`/`SYNC-*`/warnings). Real-world Minecraft 1.12.2 RLCraft 2.10 measured `0.42–0.55 ms/frame` shim swap overhead. |
 | Arch Linux (`7.3.9-arch1-1`), KDE Plasma / kwin `6.8.4` (wayland + XWayland) | Intel iGPU + NVIDIA GeForce RTX 3050 Ti Laptop GPU 4 GB (`NVIDIA PRIME`, `1920x1080@144Hz`) | NVIDIA 620.85.02 (`nvidia-open-dkms 620.85.02-1`) | shim `fa9c4e8` / collector `7415fa6` | **`PASS`** | Verified via `./scripts/compat-check.sh --with-syncval` (`PASS`, `fd_delta=0`, `VUID=0`/`SYNC=0`/`warnings=0`, `0` unexpected fallbacks; `auto` WinA `p50=0.247ms`/`p95=1.276ms`/`p99=1.812ms` at `2132.9 FPS`, `fifo` `p50=6.949ms`/`p95=7.123ms`/`p99=8.086ms` at `141.9 FPS`; `VK_EXT_present_mode_fifo_latest_ready=OK`). See cold-run `cs_stage3_watchdog` note below. |
+| Arch Linux (`7.3.9-arch1-1`), GNOME Shell `51.2` (Mutter, wayland + XWayland) | Intel iGPU + NVIDIA GeForce RTX 3050 Ti Laptop GPU 4 GB (`NVIDIA PRIME`, `1920x1080@144Hz`) | NVIDIA 620.85.02 (`nvidia-open-dkms 620.85.02-1`) | shim `fa9c4e8` / collector `4918b8a` | **`PASS`** | Verified via `./scripts/compat-check.sh --with-syncval` (`PASS` on first run, `fd_delta=0`, `VUID=0`/`SYNC=0`/`warnings=0`, `0` unexpected fallbacks, `0` lingering `test_glx` NVIDIA handles; `auto` WinA `p50=0.535ms`/`p95=1.005ms`/`p99=1.130ms` at `1922.9 FPS`, `fifo` `p50=6.929ms`/`p95=7.298ms`/`p99=8.089ms` at `144.0 FPS`; `VK_EXT_present_mode_fifo_latest_ready=OK`). See TTY3 `XDG_CURRENT_DESKTOP` detection note below. |
 
 ### Verified 12-Metric Baseline (Arch Linux / Hyprland)
 
@@ -121,15 +122,40 @@ Measured via `./scripts/compat-check.sh --with-syncval`:
   - Post-mortem symbol resolution via `systemd-coredump` and `nm -n` confirmed the abort originated in `test_glx`'s 10-second Stage-3 deadlock watchdog (`cs_stage3_watchdog`), not in `libglx_vk_present.so`.
   - All `5/5` subsequent SyncVal runs (4 standalone `--test-concurrent-stress` runs plus full `compat-check.sh --with-syncval` run 2) passed with `exit=0`, `VUID=0`, `SYNC=0`, `warnings=0`, and `fd_delta=0`.
 
+### Verified 12-Metric Report (Arch Linux / GNOME Shell 51.2 / Mutter — A-05 Wave 1)
+
+Measured via `./scripts/compat-check.sh --with-syncval`:
+- **Overall Status:** `PASS`
+- **Tested shim revision:** `fa9c4e8`
+- **Collector revision:** `4918b8a`
+
+| # | Metric | Measured Result |
+| :-: | :--- | :--- |
+| 1 | **GPU / Driver** | NVIDIA GeForce RTX 3050 Ti Laptop GPU, NVIDIA 620.85.02 (`nvidia-open-dkms 620.85.02-1`) |
+| 2 | **OS / Kernel** | Arch Linux, `7.3.9-arch1-1` |
+| 3 | **Desktop Environment** | GNOME Shell 51.2 (Mutter, wayland + XWayland) |
+| 4 | **Rendering path** | `NVIDIA PRIME` |
+| 5 | **GLX initialization** | PASS |
+| 6 | **Vulkan external memory** | PASS |
+| 7 | **External semaphore** | PASS |
+| 8 | **Swapchain lifecycle** | PASS (5/5 suites: baseline, stage2, dlsym, gl-error-preserve, stress `fd_delta=0`) |
+| 9 | **SyncVal** | `api 1.4.370` (`--test-concurrent-stress`): `exit=0`, `VUID=0`, `SYNC=0`, `warnings=0`, `fd_delta=0` |
+| 10 | **Stress test** | `exit=0`, `frames=869`, `ctx_created=127`, `ctx_reuses=41`, `surf_created=55`, `interleavings=21`, `fd_delta=0`, `errors=0` |
+| 11 | **Fallback** | `expected=14` (`ctx_full=2`, `surf_full=2`, `multi_ctx=2`, `first_bind_race=8`), `unexpected=0` |
+| 12 | **Benchmark** | `auto`: WinA(si=1) `p50=0.535ms` / `p95=1.005ms` / `p99=1.130ms` (`1922.9 FPS`), WinB(si=0) `p50=0.455ms` / `p95=0.863ms` / `p99=1.021ms` (`2180.8 FPS`); `fifo`: WinA(si=1) `p50=6.929ms` / `p95=7.298ms` / `p99=8.089ms` (`144.0 FPS`), WinB(si=0) `p50=6.939ms` / `p95=7.193ms` / `p99=8.312ms` (`144.0 FPS`) |
+
+- **Notes:** All checks passed cleanly on the first run; `VK_EXT_present_mode_fifo_latest_ready=OK`; `display=1920x1080@144Hz`; post-run `lsof /dev/nvidia*` confirmed `0` lingering `test_glx` handles (D3cold invariant preserved).
+- **Desktop Environment Detection Note:** `scripts/compat-check.sh` printed `unknown (wayland + XWayland)` because `XDG_CURRENT_DESKTOP` was unset when launching `gnome-shell --display-server --wayland` directly from TTY3 under an isolated temporary user; `gnome-shell --version` (`GNOME Shell 51.2`) and `gdctl show` (`1920x1080@144.003`) were verified in-session.
+
 ## Target Matrix for `v0.2.0` (A-05 Open Coverage)
 
-**A-05 Wave 1 is complete:** two Wayland compositors (`Hyprland 0.57.2` and `kwin 6.8.4`) are now verified **`PASS`** on NVIDIA GeForce RTX 3050 Ti Laptop GPU + `nvidia-open-dkms 620.85.02-1`. Additional GPU generations, driver branches, GNOME / Mutter, and single-GPU native desktop targets (Wave 2+) remain open for `v0.2.0`:
+**A-05 Wave 1 is complete:** all three major Wayland compositors (`Hyprland 0.57.2`, `KDE Plasma / KWin 6.8.4`, and `GNOME Shell 51.2 / Mutter`) are verified **`PASS`** on NVIDIA GeForce RTX 3050 Ti Laptop GPU + `nvidia-open-dkms 620.85.02-1`. Additional GPU generations, driver branches, and single-GPU native desktop targets (Wave 2+) remain open for `v0.2.0`:
 
 | Target Axis | Environment / Hardware | Status |
 | :--- | :--- | :---: |
 | Compositor | Hyprland 0.57.2 (XWayland) — verified baseline | **`PASS`** |
 | Compositor | KDE Plasma / KWin 6.8.4 (XWayland) — A-05 Wave 1 verified | **`PASS`** |
-| Compositor | GNOME / Mutter (XWayland) | `Untested` |
+| Compositor | GNOME Shell 51.2 / Mutter (XWayland) — A-05 Wave 1 verified | **`PASS`** |
 | GPU Architecture | NVIDIA Turing (RTX 20-series / GTX 16-series) | `Untested` |
 | GPU Architecture | NVIDIA Ada Lovelace (RTX 40-series) | `Untested` |
 | GPU Architecture | NVIDIA Blackwell (RTX 50-series) | `Untested` |
