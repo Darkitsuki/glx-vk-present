@@ -20,6 +20,8 @@ body:
 
         Paste the generated summary fields and Markdown report below. Do **not** classify missing required Vulkan/GL extensions as `FAIL` — use `UNSUPPORTED`.
 
+        Windows user with an NVIDIA Turing (GTX 16 / RTX 20), Ada (RTX 40), or Blackwell (RTX 50) GPU? Follow the RAM-only [Live USB Testing Guide](https://github.com/Darkitsuki/glx-vk-present/blob/main/docs/live-usb-testing.md) to test without modifying your Windows installation.
+
   - type: input
     id: os_kernel
     attributes:
